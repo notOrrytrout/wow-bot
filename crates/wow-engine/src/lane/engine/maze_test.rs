@@ -9,6 +9,7 @@ const FIXTURE_RECONSTRUCTION_GUARD: Duration = Duration::from_secs(12);
 struct Maze {
     root: PathBuf,
     cells: Vec<(i32, i32)>,
+    elevations: Vec<[f32; 4]>,
     walls: Vec<([f32; 2], [f32; 2])>,
     start: WorldPosition,
     goal: WorldPosition,
@@ -45,6 +46,111 @@ fn place(p: Vec3) -> WorldPosition {
         orientation: 0.,
     }
 }
+fn cell_vertices((cx, cy): (i32, i32), heights: &[f32; 4]) -> [[f32; 3]; 4] {
+    let x = X + cx as f32 * CELL;
+    let y = Y + cy as f32 * CELL;
+    [
+        [x, y, heights[0]],
+        [x + CELL, y, heights[1]],
+        [x + CELL, y + CELL, heights[2]],
+        [x, y + CELL, heights[3]],
+    ]
+}
+
+fn write_fixture_model(
+    root: &std::path::Path,
+    name: &str,
+    quads: impl ExactSizeIterator<Item = [[f32; 3]; 4]>,
+) {
+    let quad_count = quads.len();
+    let mut model = b"VMAP_4.8WMOD".to_vec();
+    model.extend([0; 8]);
+    model.extend(b"GMOD");
+    u32b(&mut model, 1);
+    model.extend([0; 32]);
+    model.extend(b"VERT");
+    u32b(&mut model, 0);
+    u32b(&mut model, (quad_count * 4) as u32);
+    for quad in quads {
+        for [x, y, z] in quad {
+            for v in [-x, -y, z] {
+                f32b(&mut model, v);
+            }
+        }
+    }
+    model.extend(b"TRIM");
+    u32b(&mut model, 0);
+    u32b(&mut model, (quad_count * 2) as u32);
+    for i in 0..quad_count {
+        for j in [0, 1, 2, 0, 2, 3] {
+            u32b(&mut model, (i * 4 + j) as u32);
+        }
+    }
+    model.extend(b"MBIH");
+    model.extend([0; 32]);
+    model.extend(b"LIQU");
+    u32b(&mut model, 0);
+    fs::write(root.join(format!("vmaps/{name}.vmo")), model).unwrap();
+}
+
+fn push_fixture_placement(tile: &mut Vec<u8>, name: &str, flags: u32, min_z: f32, max_z: f32) {
+    let org = 32.0_f32 * 533.3333;
+    u32b(tile, flags);
+    tile.extend([0; 6]);
+    for v in [org, org, 0., 0., 0., 0., 1.] {
+        f32b(tile, v);
+    }
+    for v in [
+        org - (X + 49.),
+        org - (Y + 17.),
+        min_z,
+        org - (X - 1.),
+        org - (Y - 1.),
+        max_z,
+    ] {
+        f32b(tile, v);
+    }
+    u32b(tile, name.len() as u32);
+    tile.extend(name.as_bytes());
+    u32b(tile, 0);
+}
+
+#[derive(Clone, Copy)]
+enum FixtureSupport {
+    TerrainOnly,
+    LayeredWmo,
+}
+
+fn connected_corridor_walls(cells: &[(i32, i32)]) -> Vec<([f32; 2], [f32; 2])> {
+    let mut walls = Vec::new();
+    // MMAP is inset from collision by 0.75 yd. It models radius-baked
+    // walkability like extracted assets, not a zero-radius corridor.
+    for &(cx, cy) in cells {
+        let x = X + cx as f32 * CELL;
+        let y = Y + cy as f32 * CELL;
+        for (dx, dy, a, b) in [
+            (0, -1, [x - 0.75, y - 0.75], [x + CELL + 0.75, y - 0.75]),
+            (
+                1,
+                0,
+                [x + CELL + 0.75, y - 0.75],
+                [x + CELL + 0.75, y + CELL + 0.75],
+            ),
+            (
+                0,
+                1,
+                [x - 0.75, y + CELL + 0.75],
+                [x + CELL + 0.75, y + CELL + 0.75],
+            ),
+            (-1, 0, [x - 0.75, y - 0.75], [x - 0.75, y + CELL + 0.75]),
+        ] {
+            if !cells.contains(&(cx + dx, cy + dy)) {
+                walls.push((a, b));
+            }
+        }
+    }
+    walls
+}
 impl Maze {
     fn create(known_corridor: bool, closed: bool) -> Self {
         let root = Self::fixture_root();
@@ -58,32 +164,7 @@ impl Maze {
             cells.extend((4..=6).map(|x| (x, 3)));
             cells.extend((0..=2).rev().map(|y| (6, y)));
             cells.extend((7..=10).map(|x| (x, 0)));
-            // MMAP is inset from collision by 0.75 yd. It models radius-baked
-            // walkability like extracted assets, not a zero-radius corridor.
-            for &(cx, cy) in &cells {
-                let x = X + cx as f32 * CELL;
-                let y = Y + cy as f32 * CELL;
-                for (dx, dy, a, b) in [
-                    (0, -1, [x - 0.75, y - 0.75], [x + CELL + 0.75, y - 0.75]),
-                    (
-                        1,
-                        0,
-                        [x + CELL + 0.75, y - 0.75],
-                        [x + CELL + 0.75, y + CELL + 0.75],
-                    ),
-                    (
-                        0,
-                        1,
-                        [x - 0.75, y + CELL + 0.75],
-                        [x + CELL + 0.75, y + CELL + 0.75],
-                    ),
-                    (-1, 0, [x - 0.75, y - 0.75], [x - 0.75, y + CELL + 0.75]),
-                ] {
-                    if !cells.contains(&(cx + dx, cy + dy)) {
-                        walls.push((a, b));
-                    }
-                }
-            }
+            walls = connected_corridor_walls(&cells);
             (center((0, 0)), center((10, 0)))
         } else {
             // Full rectangular mesh; walls exist ONLY in VMAP. Three
@@ -106,6 +187,70 @@ impl Maze {
             (center((0, 0)), center((11, 0)))
         };
         Self::write_fixture(root, cells, walls, start, goal)
+    }
+
+    fn create_blind_switchback() -> Self {
+        // Straight ahead turns into a blind, closed branch. The only route
+        // to the goal goes east first, bends north, and then returns west.
+        let cells = (0..=5)
+            .map(|x| (x, 0))
+            .chain([(5, 1), (3, 1), (3, 2), (3, 3), (2, 3), (1, 3)])
+            .collect::<Vec<_>>();
+        let walls = connected_corridor_walls(&cells);
+        Self::write_fixture(
+            Self::fixture_root(),
+            cells,
+            walls,
+            center((0, 0)),
+            center((1, 3)),
+        )
+    }
+
+    fn create_upper_return() -> Self {
+        Self::create_upper_return_with_support(FixtureSupport::LayeredWmo)
+    }
+
+    fn create_upper_return_with_support(support: FixtureSupport) -> Self {
+        // Goal is directly above the start, but the only connected ascent
+        // must go away from it and around the landing. Two graded polygons
+        // model the stair flight's walkable surface; the two floors share
+        // the exact start/goal XY but not a polygon or height.
+        const UPPER: f32 = 3.5;
+        let (cells, elevations) = (0..=3)
+            .map(|x| ((x, 0), [0.; 4]))
+            .chain([
+                ((3, 1), [0., 0., 1.75, 1.75]),
+                ((3, 2), [1.75, 1.75, UPPER, UPPER]),
+                ((3, 3), [UPPER; 4]),
+                ((2, 3), [UPPER; 4]),
+                ((1, 3), [UPPER; 4]),
+                ((0, 3), [UPPER; 4]),
+                ((0, 2), [UPPER; 4]),
+                ((0, 1), [UPPER; 4]),
+                ((0, 0), [UPPER; 4]),
+            ])
+            .unzip();
+        let xl = X - 0.75;
+        let xr = X + 16.75;
+        let yl = Y - 0.75;
+        let yr = Y + 16.75;
+        Self::write_fixture_with_elevations(
+            Self::fixture_root(),
+            cells,
+            elevations,
+            vec![
+                ([xl, yl], [xr, yl]),
+                ([xr, yl], [xr, yr]),
+                ([xr, yr], [xl, yr]),
+                ([xl, yr], [xl, yl]),
+            ],
+            center((0, 0)),
+            Vec3 {
+                z: UPPER,
+                ..center((0, 0))
+            },
+            support,
+        )
     }
 
     fn fixture_root() -> PathBuf {
@@ -189,6 +334,32 @@ impl Maze {
         start: Vec3,
         goal: Vec3,
     ) -> Self {
+        let elevations = vec![[0.; 4]; cells.len()];
+        Self::write_fixture_with_elevations(
+            root,
+            cells,
+            elevations,
+            walls,
+            start,
+            goal,
+            FixtureSupport::TerrainOnly,
+        )
+    }
+
+    fn write_fixture_with_elevations(
+        root: PathBuf,
+        cells: Vec<(i32, i32)>,
+        elevations: Vec<[f32; 4]>,
+        walls: Vec<([f32; 2], [f32; 2])>,
+        start: Vec3,
+        goal: Vec3,
+        support: FixtureSupport,
+    ) -> Self {
+        assert_eq!(cells.len(), elevations.len());
+        let min_z = elevations.iter().flatten().copied().fold(0., f32::min);
+        let max_z = elevations.iter().flatten().copied().fold(0., f32::max);
+        let graded = |height: &[f32; 4]| height.iter().skip(1).any(|z| *z != height[0]);
+        let detail_triangles = 2 * elevations.iter().filter(|height| graded(height)).count() as u32;
         let mut params = vec![];
         for v in [Y, 0., X, 533.3333, 533.3333] {
             f32b(&mut params, v);
@@ -198,40 +369,82 @@ impl Maze {
         fs::write(root.join("mmaps/000.mmap"), params).unwrap();
         let mut tile = vec![];
         let n = cells.len() as u32;
-        for v in [0x444e4156, 7, 0, 0, 0, 0, n, n * 4, 0, n, 0, 0, 0, 0, n] {
+        for v in [
+            0x444e4156,
+            7,
+            0,
+            0,
+            0,
+            0,
+            n,
+            n * 4,
+            0,
+            n,
+            0,
+            detail_triangles,
+            0,
+            0,
+            n,
+        ] {
             u32b(&mut tile, v);
         }
-        for v in [1.6, 0.5, 0.4, Y, 0., X, Y + 16., 0., X + 48., 1.] {
+        for v in [1.6, 0.5, 0.4, Y, min_z, X, Y + 16., max_z, X + 48., 1.] {
             f32b(&mut tile, v);
         }
-        for &(cx, cy) in &cells {
-            let x = X + cx as f32 * CELL;
-            let y = Y + cy as f32 * CELL;
+        for (&cell, heights) in cells.iter().zip(&elevations) {
             // Detour coordinate ordering [WoW y, height, WoW x].
-            for (vx, vy) in [(x, y), (x + CELL, y), (x + CELL, y + CELL), (x, y + CELL)] {
-                for v in [vy, 0., vx] {
+            for [x, y, z] in cell_vertices(cell, heights) {
+                for v in [y, z, x] {
                     f32b(&mut tile, v);
                 }
             }
         }
-        let ids: HashMap<_, _> = cells
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|(i, c)| (c, (i + 1) as u16))
-            .collect();
+        let mut ids: HashMap<_, Vec<_>> = HashMap::new();
+        for (i, c) in cells.iter().copied().enumerate() {
+            ids.entry(c).or_default().push(i);
+        }
         for (i, &(cx, cy)) in cells.iter().enumerate() {
             u32b(&mut tile, 0);
             for j in 0..6 {
                 u16b(&mut tile, if j < 4 { (i * 4 + j) as u16 } else { 0 });
             }
-            for d in [(0, -1), (1, 0), (0, 1), (-1, 0), (99, 99), (99, 99)] {
-                u16b(&mut tile, *ids.get(&(cx + d.0, cy + d.1)).unwrap_or(&0));
+            for (dx, dy, [a, b], [c, d]) in [
+                (0, -1, [0, 1], [3, 2]),
+                (1, 0, [1, 2], [0, 3]),
+                (0, 1, [3, 2], [0, 1]),
+                (-1, 0, [0, 3], [1, 2]),
+            ] {
+                let id = ids
+                    .get(&(cx + dx, cy + dy))
+                    .and_then(|neighbors| {
+                        neighbors.iter().copied().find(|&j| {
+                            elevations[i][a] == elevations[j][c]
+                                && elevations[i][b] == elevations[j][d]
+                        })
+                    })
+                    .map_or(0, |j| (j + 1) as u16);
+                u16b(&mut tile, id);
             }
+            u16b(&mut tile, 0);
+            u16b(&mut tile, 0);
             u16b(&mut tile, 1);
             tile.extend([4, 1]);
         }
-        tile.resize(tile.len() + cells.len() * 12, 0);
+        // Actual Detour detail triangles for a graded support polygon.
+        // Without them the parser uses the mean Z of all four vertices.
+        let mut triangle_base = 0;
+        for height in &elevations {
+            u32b(&mut tile, 0);
+            u32b(&mut tile, triangle_base);
+            let count = if graded(height) { 2 } else { 0 };
+            tile.extend([0, count, 0, 0]);
+            triangle_base += u32::from(count);
+        }
+        for height in &elevations {
+            if graded(height) {
+                tile.extend([0, 1, 2, 0, 0, 2, 3, 0]);
+            }
+        }
         let mut mmap = vec![];
         for v in [0x4d4d4150, 7, 19, tile.len() as u32] {
             u32b(&mut mmap, v);
@@ -250,62 +463,38 @@ impl Maze {
         height[44..48].copy_from_slice(b"MHGT");
         height[48..52].copy_from_slice(&1_u32.to_le_bytes());
         fs::write(root.join("maps/0003132.map"), height).unwrap();
-        // Build matching actual collision triangles. Fixture.m2 shares the
-        // normal VMAP parser, tree, placement transform and swept capsule.
-        let mut model = b"VMAP_4.8WMOD".to_vec();
-        model.extend([0; 8]);
-        model.extend(b"GMOD");
-        u32b(&mut model, 1);
-        model.extend([0; 32]);
-        model.extend(b"VERT");
-        u32b(&mut model, 0);
-        u32b(&mut model, (walls.len() * 4) as u32);
-        for &(a, b) in &walls {
-            for (p, z) in [(a, 0.), (b, 0.), (b, 3.), (a, 3.)] {
-                for v in [-p[0], -p[1], z] {
-                    f32b(&mut model, v);
-                }
-            }
-        }
-        model.extend(b"TRIM");
-        u32b(&mut model, 0);
-        u32b(&mut model, (walls.len() * 2) as u32);
-        for i in 0..walls.len() {
-            for j in [0, 1, 2, 0, 2, 3] {
-                u32b(&mut model, (i * 4 + j) as u32);
-            }
-        }
-        model.extend(b"MBIH");
-        model.extend([0; 32]);
-        model.extend(b"LIQU");
-        u32b(&mut model, 0);
-        fs::write(root.join("vmaps/fixture.m2.vmo"), model).unwrap();
-        fs::write(root.join("vmaps/000.vmtree"), b"VMAP_4.8\x01NODE").unwrap();
-        let org = 32.0_f32 * 533.3333;
+        // The vertical walls stay M2 obstacles; they are not floor evidence.
+        write_fixture_model(
+            &root,
+            "fixture.m2",
+            walls.iter().map(|&([ax, ay], [bx, by])| {
+                [[ax, ay, 0.], [bx, by, 0.], [bx, by, 3.], [ax, ay, 3.]]
+            }),
+        );
+        let layered = matches!(support, FixtureSupport::LayeredWmo);
         let mut placement = b"VMAP_4.8".to_vec();
-        u32b(&mut placement, 1);
-        u32b(&mut placement, 5);
-        placement.extend([0; 6]);
-        for v in [org, org, 0., 0., 0., 0., 1.] {
-            f32b(&mut placement, v);
+        u32b(&mut placement, 1 + u32::from(layered));
+        push_fixture_placement(&mut placement, "fixture.m2", 5, 0., 3.);
+        if layered {
+            // A terrain raster can describe the ground beneath these stairs,
+            // but not two surfaces at the same XY. Encode the physical ramp
+            // and both decks as WMO floor triangles matching the MMAP cells.
+            write_fixture_model(
+                &root,
+                "floor.wmo",
+                cells
+                    .iter()
+                    .zip(&elevations)
+                    .map(|(&cell, heights)| cell_vertices(cell, heights)),
+            );
+            push_fixture_placement(&mut placement, "floor.wmo", 4, min_z, max_z);
         }
-        for v in [
-            org - (X + 49.),
-            org - (Y + 17.),
-            0.,
-            org - (X - 1.),
-            org - (Y - 1.),
-            3.,
-        ] {
-            f32b(&mut placement, v);
-        }
-        u32b(&mut placement, 10);
-        placement.extend(b"fixture.m2");
-        u32b(&mut placement, 0);
+        fs::write(root.join("vmaps/000.vmtree"), b"VMAP_4.8\x01NODE").unwrap();
         fs::write(root.join("vmaps/000_32_31.vmtile"), placement).unwrap();
         Self {
             root,
             cells,
+            elevations,
             walls,
             start: place(start),
             goal: place(goal),
@@ -329,11 +518,28 @@ impl Maze {
             let f = i as f32 / n as f32;
             let x = a.x + (b.x - a.x) * f;
             let y = a.y + (b.y - a.y) * f;
-            if !self.cells.iter().any(|&(cx, cy)| {
-                let l = X + cx as f32 * CELL;
-                let d = Y + cy as f32 * CELL;
-                x >= l - 0.001 && x <= l + CELL + 0.001 && y >= d - 0.001 && y <= d + CELL + 0.001
-            }) {
+            let z = a.z + (b.z - a.z) * f;
+            if !self
+                .cells
+                .iter()
+                .zip(&self.elevations)
+                .any(|(&(cx, cy), h)| {
+                    let l = X + cx as f32 * CELL;
+                    let d = Y + cy as f32 * CELL;
+                    if !(x >= l - 0.001
+                        && x <= l + CELL + 0.001
+                        && y >= d - 0.001
+                        && y <= d + CELL + 0.001)
+                    {
+                        return false;
+                    }
+                    let u = ((x - l) / CELL).clamp(0., 1.);
+                    let v = ((y - d) / CELL).clamp(0., 1.);
+                    let south = h[0] + (h[1] - h[0]) * u;
+                    let north = h[3] + (h[2] - h[3]) * u;
+                    (z - (south + (north - south) * v)).abs() <= 0.18
+                })
+            {
                 return false;
             }
             for &(p, q) in &self.walls {
@@ -363,6 +569,9 @@ struct Metrics {
     directed_after_rollover: usize,
     directed_fault_tested: bool,
     entered_at: Option<usize>,
+    farthest_x: f32,
+    maximum_z: f32,
+    reversals: usize,
 }
 #[derive(Clone, Copy, Debug)]
 enum DirectedReceiptFault {
@@ -489,6 +698,17 @@ async fn drive_case(
             });
         }
     }
+    // The planar controls intentionally use a quest-zero dummy key.
+    // For stacked ground, model an active travel objective so the production
+    // SearchArea gate applies its real 3D arrival rule.
+    let objective_quest = u32::from(maze.start.point.z != maze.goal.point.z);
+    if objective_quest != 0 {
+        state.quests.journal_authoritative = true;
+        state
+            .quests
+            .active
+            .insert(objective_quest, wow_state::quests::QuestProgress::default());
+    }
     let (mut engine, mut output) = test_engine(
         Mission::goal(MissionId(1), "walk through synthetic maze"),
         state,
@@ -506,10 +726,9 @@ async fn drive_case(
         engine = engine.with_diagnostics(logger.clone());
     }
     engine.observe_vision_player_pose(maze.start, 100, true);
-    // The engine stores work in a typed quest-work container even for this
-    // direct movement lifecycle. No actual quest journal, giver or target.
+    // Drive the real movement lifecycle, not quest selection or interaction.
     let work = engine.set_work(QuestWorkKey::TravelToObjective {
-        quest: 0,
+        quest: objective_quest,
         objective: 0,
         destination: maze.goal,
     });
@@ -529,6 +748,16 @@ async fn drive_case(
             MovementPurpose::SearchArea
         },
     );
+    if objective_quest != 0 {
+        assert!(
+            engine
+                .pending_movement
+                .as_ref()
+                .unwrap()
+                .uses_3d_arrival(false),
+            "a stacked quest fixture must not use planar arrival"
+        );
+    }
     if let Some(via) = via {
         // Test-only exact initial actual proof, subsequent steps and receipts
         // still go through the ordinary lane. No raw-tail actuation.
@@ -588,6 +817,7 @@ async fn drive_case(
             prepared: None,
             incumbent: None,
             protect_retained_turn: false,
+            retreat_origin: None,
             residual_dispatch: None,
             last_turn_residual_index: 0,
             contact_split_index: 0,
@@ -628,7 +858,12 @@ async fn drive_case(
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
-    let mut metric = Metrics::default();
+    let mut metric = Metrics {
+        farthest_x: maze.start.point.x,
+        maximum_z: maze.start.point.z,
+        ..Metrics::default()
+    };
+    let mut previous_delta: Option<(f32, f32)> = None;
     let mut history = ground_history::Trail::default();
     history.observe(maze.start.point);
     let began = Instant::now();
@@ -739,6 +974,18 @@ async fn drive_case(
                 assert!(!history.observe(point), "revisited prior ground: {point:?}");
                 metric.arc += current.point.distance(point);
                 metric.moves += 1;
+                metric.farthest_x = metric.farthest_x.max(point.x);
+                metric.maximum_z = metric.maximum_z.max(point.z);
+                let dx = point.x - current.point.x;
+                let dy = point.y - current.point.y;
+                if dx != 0. || dy != 0. {
+                    if previous_delta
+                        .is_some_and(|(x, y)| x * dx + y * dy < -0.65 * x.hypot(y) * dx.hypot(dy))
+                    {
+                        metric.reversals += 1;
+                    }
+                    previous_delta = Some((dx, dy));
+                }
                 let heading = (point.y - current.point.y).atan2(point.x - current.point.x);
                 if current.point.distance(point) > 0.2 {
                     let turn = (heading - prior_heading + std::f32::consts::PI)
@@ -962,6 +1209,139 @@ async fn synthetic_maze_vmap_only_walk_turns_without_stop() {
     assert!(
         m.arrived && m.left >= 2 && m.right >= 2 && m.stops_before_exit == 0,
         "local wall steering acceptance: {m:?}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "strict extended synthetic switchback and blind branch replay"]
+async fn synthetic_maze_blind_branch_checked_switchback() {
+    let maze = Maze::create_blind_switchback();
+    let metrics = Box::pin(drive(&maze, false, Duration::from_secs(30))).await;
+    assert!(
+        metrics.arrived
+            && metrics.left >= 2
+            && metrics.stops_before_exit == 0
+            && metrics.reversals == 0
+            && metrics.farthest_x <= X + 4. * CELL + 0.001,
+        "did not take the checked switchback before the blind branch: {metrics:?}"
+    );
+}
+
+#[test]
+fn synthetic_maze_rejects_unsupported_corner_chords_on_both_floors() {
+    let maze = Maze::create_upper_return();
+    for (start, unsafe_end, corner) in [
+        (
+            Vec3::new(21.927616, -56.000244, 0.),
+            Vec3::new(22.511662, -55.650513, 0.152901),
+            Vec3::new(22., -56., 0.),
+        ),
+        (
+            Vec3::new(14.36062, -47.978962, 3.5),
+            Vec3::new(13.793291, -48.262016, 3.5),
+            Vec3::new(14., -48., 3.5),
+        ),
+    ] {
+        assert!(!maze.step_clear(start, unsafe_end));
+        assert!(maze.step_clear(start, corner) && maze.step_clear(corner, unsafe_end));
+        let c = maze.controller();
+        let from = place(start);
+        let route = c
+            .plan_route_cancellable(from, unsafe_end, &|| false)
+            .unwrap();
+        c.install_route(route, start);
+        let next = c
+            .next_step_with_3d_arrival(
+                from,
+                unsafe_end,
+                0.,
+                wow_navigation::LocomotionMode::Ground,
+                true,
+            )
+            .unwrap()
+            .unwrap()
+            .next;
+        assert_ne!(next, unsafe_end);
+        assert!(
+            maze.step_clear(start, next) && c.strictly_clear_ground_step(from, next),
+            "{start:?} -> {next:?}"
+        );
+        assert!(next.distance(unsafe_end) < start.distance(unsafe_end));
+    }
+}
+
+#[test]
+fn synthetic_maze_upper_ramp_physical_support_matches_checked_steps() {
+    let supported = Maze::create_upper_return();
+    // Retain the original contradictory fixture: graded MMAP, flat Z=0
+    // terrain and wall-only VMAP. Its mesh alone is not a physical ramp.
+    let contradictory = Maze::create_upper_return_with_support(FixtureSupport::TerrainOnly);
+    let rise_per_yard = supported.goal.point.z / (2. * CELL);
+    for offset in [0., 0.25, 0.5] {
+        let from = place(Vec3::new(
+            center((3, 0)).x,
+            Y + CELL + offset,
+            rise_per_yard * offset,
+        ));
+        let to = Vec3::new(
+            from.point.x,
+            from.point.y + 0.5,
+            from.point.z + rise_per_yard * 0.5,
+        );
+        for (maze, should_match) in [(&supported, true), (&contradictory, false)] {
+            let c = maze.controller();
+            let raw = c.plan_route_cancellable(from, to, &|| false).unwrap();
+            assert!(raw.points().last().unwrap().distance(to) <= 0.01);
+            c.install_route(raw, from.point);
+            let step = c.next_step_with_3d_arrival(
+                from,
+                to,
+                0.,
+                wow_navigation::LocomotionMode::Ground,
+                true,
+            );
+            if should_match {
+                let next = step.unwrap().unwrap().next;
+                assert!(
+                    next.distance(to) <= 0.01,
+                    "{from:?} -> {next:?}, wanted {to:?}"
+                );
+                assert!(c.strictly_clear_ground_step(from, next));
+                assert!(maze.step_clear(from.point, next));
+            } else if let Ok(Some(step)) = step {
+                assert!(
+                    step.next.distance(to) > 0.01 || !maze.step_clear(from.point, step.next),
+                    "flat terrain and wall-only VMAP must not prove this physical ramp step"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "strict extended connected two-floor stair-surface replay"]
+async fn synthetic_maze_upper_goal_requires_away_ascent_and_return() {
+    let maze = Maze::create_upper_return();
+    assert_eq!(
+        (maze.start.point.x, maze.start.point.y),
+        (maze.goal.point.x, maze.goal.point.y)
+    );
+    let controller = maze.controller();
+    let lower = controller.ground_surface_identity(maze.start).unwrap();
+    let upper = controller.ground_surface_identity(maze.goal).unwrap();
+    assert_ne!(
+        lower, upper,
+        "goal and origin must project to different floors"
+    );
+    let metrics = Box::pin(drive(&maze, false, Duration::from_secs(30))).await;
+    assert!(
+        metrics.arrived
+            && metrics.left >= 2
+            && metrics.stops_before_exit == 0
+            && metrics.reversals == 0
+            && metrics.farthest_x >= center((2, 0)).x
+            && metrics.maximum_z >= maze.goal.point.z - 0.18,
+        "did not take the supported ascent away from the upper goal: {metrics:?}"
     );
 }
 
@@ -2991,6 +3371,7 @@ async fn directed_coldridge_late_seam_exact_retained_diagnostic() {
         prepared: None,
         incumbent: None,
         protect_retained_turn: false,
+        retreat_origin: None,
         residual_dispatch: None,
         last_turn_residual_index: 0,
         contact_split_index: 0,
@@ -3438,6 +3819,7 @@ async fn directed_actual_current_cursor_stitch_diagnostic() {
         prepared: None,
         incumbent: None,
         protect_retained_turn: false,
+        retreat_origin: None,
         residual_dispatch: None,
         last_turn_residual_index: 0,
         contact_split_index: 0,
@@ -3836,6 +4218,7 @@ async fn directed_rev16_reverse_incumbent_diagnostic() {
         prepared: None,
         incumbent: None,
         protect_retained_turn: false,
+        retreat_origin: None,
         residual_dispatch: None,
         last_turn_residual_index: 0,
         contact_split_index: 0,
@@ -4047,6 +4430,7 @@ async fn directed_pending_suffix_actual_worker_and_receipt_order() {
         prepared: first.prepared.map(|p| *p),
         incumbent: None,
         protect_retained_turn: false,
+        retreat_origin: None,
         residual_dispatch: None,
         last_turn_residual_index: 0,
         contact_split_index: 0,
@@ -5458,6 +5842,7 @@ async fn drive_localized_body_avoidance_predecessor(stitched: bool) {
         prepared: None,
         incumbent: None,
         protect_retained_turn: false,
+        retreat_origin: None,
         residual_dispatch: None,
         last_turn_residual_index: 0,
         contact_split_index: 0,
@@ -6177,6 +6562,7 @@ async fn coldridge_q2160_later_normal_portal_actual_lane() {
         prepared: None,
         incumbent: None,
         protect_retained_turn: false,
+        retreat_origin: None,
         residual_dispatch: None,
         last_turn_residual_index: 0,
         contact_split_index: 0,

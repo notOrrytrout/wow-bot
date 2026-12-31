@@ -14,6 +14,36 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+/// Clip the segment in Detour's XZ plane against a convex polygon of
+/// either winding. Double precision keeps edge contacts at the same t.
+fn footprint_interval(chord: [DetourPoint; 2], poly: &[DetourPoint]) -> Option<(f64, f64)> {
+    let edges = || poly.iter().zip(poly.iter().cycle().skip(1));
+    let area = edges()
+        .map(|(a, b)| f64::from(a.x) * f64::from(b.z) - f64::from(b.x) * f64::from(a.z))
+        .sum::<f64>();
+    if area == 0. || !area.is_finite() {
+        return None;
+    }
+    let (mut lo, mut hi) = (0_f64, 1_f64);
+    for (a, b) in edges() {
+        let dist = |p: DetourPoint| {
+            area.signum()
+                * ((f64::from(b.x) - f64::from(a.x)) * (f64::from(p.z) - f64::from(a.z))
+                    - (f64::from(b.z) - f64::from(a.z)) * (f64::from(p.x) - f64::from(a.x)))
+        };
+        let [d, e] = chord.map(dist);
+        if d < 0. && e < 0. {
+            return None;
+        }
+        if d < 0. {
+            lo = lo.max(d / (d - e));
+        } else if e < 0. {
+            hi = hi.min(d / (d - e));
+        }
+    }
+    (lo <= hi).then_some((lo, hi))
+}
+
 #[derive(Debug)]
 pub(super) struct CachedTile {
     raw: MmapTile,
@@ -838,6 +868,7 @@ impl NavigationData {
             .unzip();
         let mut evidence = super::vision::LocalGeometrySample::new(started_at, samples);
         evidence.exact_surfaces = exact_surfaces;
+
         if let Some(assets) = assets {
             assets.extend(used.iter().cloned());
         }
@@ -847,6 +878,106 @@ impl NavigationData {
                 .collect(),
         );
         Some(evidence)
+    }
+
+    // Two non-neighbor ground polygons can touch at just one vertex. A
+    // short chord can leave the mesh and return between consecutive probes.
+    // Use the actual convex footprints, without nearest-point tolerance.
+    pub(crate) fn unsupported_corner(
+        &self,
+        map: u32,
+        points: &[[f32; 3]],
+        surfaces: &[Option<super::surface::RouteSurface>],
+    ) -> Option<wow_domain::Vec3> {
+        for (pair, hits) in points.windows(2).zip(surfaces.windows(2)) {
+            let [Some(a), Some(b)] = hits else { continue };
+            if a.identity == b.identity
+                || a.identity.tile != b.identity.tile
+                || a.asset_identity != b.asset_identity
+            {
+                continue;
+            }
+            let mut batch = GeometryBatch::new(self, map);
+            let queried = batch.tile_at(pair[0])?;
+            if queried.identity != a.asset_identity {
+                continue;
+            }
+            let tile = &queried.geometry;
+            let left = tile.polygons.get(a.identity.polygon)?;
+            if left
+                .neighbors
+                .iter()
+                .any(|&neighbor| usize::from(neighbor) == b.identity.polygon + 1)
+            {
+                continue;
+            }
+            let av = tile.polygon_points(a.identity.polygon)?;
+            let bv = tile.polygon_points(b.identity.polygon)?;
+            let mut common = av.iter().filter(|p| bv.contains(p));
+            let Some(vertex) = common.next() else {
+                continue;
+            };
+            if common.next().is_some() {
+                continue;
+            }
+            let (x, y, z) = vertex.to_wow();
+            let f = |p: [f32; 3]| DetourPoint::from_wow(p[0], p[1], p[2]).ok();
+            let chord = [f(pair[0])?, f(pair[1])?];
+            let Some((_, exit)) = footprint_interval(chord, &av) else {
+                continue;
+            };
+            let Some((entry, _)) = footprint_interval(chord, &bv) else {
+                continue;
+            };
+            if exit >= entry {
+                continue;
+            }
+            let mut spans = Vec::new();
+            for id in tile.nearby_with_extent(
+                pair[0],
+                (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]),
+            ) {
+                if id == a.identity.polygon || id == b.identity.polygon {
+                    continue;
+                }
+                let p = &tile.polygons[id];
+                if !p.walkable(false)
+                    || super::surface::SurfaceKind::from_flags(p.flags)
+                        != super::surface::SurfaceKind::Ground
+                {
+                    continue;
+                }
+                let Some((start, end)) = footprint_interval(chord, &tile.polygon_points(id)?)
+                else {
+                    continue;
+                };
+                if start >= entry || end <= exit {
+                    continue;
+                }
+                // A filled adjoining cell on this floor removes the gap.
+                let t = ((start.max(exit) + end.min(entry)) * 0.5) as f32;
+                let h = tile.surface_height(
+                    id,
+                    chord[0].x + t * (chord[1].x - chord[0].x),
+                    chord[0].z + t * (chord[1].z - chord[0].z),
+                );
+                if h.is_some_and(|h| (h - z).abs() <= crate::vmap::FLOOR_MATCH_YARDS) {
+                    spans.push((start, end));
+                }
+            }
+            spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut covered = exit;
+            for (start, end) in spans {
+                if start > covered {
+                    break;
+                }
+                covered = covered.max(end);
+            }
+            if covered < entry && batch.is_current() {
+                return Some(wow_domain::Vec3::new(x, y, z));
+            }
+        }
+        None
     }
 
     /// Only named assets from this exact executable strip. No reprojection or

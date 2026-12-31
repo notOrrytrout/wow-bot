@@ -1005,6 +1005,221 @@ impl MovementController {
         Ok(None)
     }
 
+    // Propose a connected approach only when the entire catalogued directional
+    // contact sequence has a fresh strict replay. Local movement is still
+    // submitted and reconciled one checked horizon at a time.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_connected_portal_approach(
+        &self,
+        request: GroundStaticJoinRequest,
+        hint: EntranceHint,
+        site: &EntranceSite,
+        candidate: &EntranceCandidate,
+        tables: &EnvironmentTables,
+        stop: &(dyn Fn() -> bool + Sync),
+        allow_step: &impl Fn(WorldPosition, Vec3) -> bool,
+        allow_route: &impl Fn(&PlannedRoute) -> bool,
+        reverses: &impl Fn(&PlannedRoute) -> bool,
+    ) -> Option<PlannedRoute> {
+        const MAX_EXPANDED: usize = 48;
+        const MAX_NODES: usize = 192;
+        let entry = hint.entry_point();
+        let initial = request.current;
+        if stop() || initial.point.distance(entry) > 20. {
+            return None;
+        }
+        let root = self.terrain.maps_dir().parent()?;
+        let nav = self.navigation.as_ref()?;
+        let contacts = candidate
+            .directional_steps
+            .get(hint.direction)?
+            .as_deref()?;
+        let exit = *contacts.last()?;
+        if contacts.first() != Some(&entry) || contacts.len() < 2 {
+            return None;
+        }
+        let from_label = [LocalEnvironment::Outdoor, LocalEnvironment::Indoor][hint.direction];
+        let to_label = [LocalEnvironment::Indoor, LocalEnvironment::Outdoor][hint.direction];
+        let join = |prior: Option<&PlannedRoute>, mut leg: PlannedRoute| -> Option<PlannedRoute> {
+            leg.destination = request.destination;
+            leg.corridor = None;
+            leg.independent_legs = None;
+            leg.pending_suffix = None;
+            leg.replan_at_end = true;
+            leg.exact_connector_terminal = true;
+            leg.connector_prefix_len = leg.points.len();
+            let combined = match prior {
+                None => leg,
+                Some(p) => append_local_connector_leg(p, leg)?,
+            };
+            (combined.integrity_issue().is_none()
+                && !reverses(&combined)
+                && allow_route(&combined)
+                && combined.points.windows(3).all(|w| {
+                    let (a, b) = (w[1].x - w[0].x, w[1].y - w[0].y);
+                    let (x, y) = (w[2].x - w[1].x, w[2].y - w[1].y);
+                    a * x + b * y >= -0.65 * a.hypot(b) * x.hypot(y)
+                }))
+            .then_some(combined)
+        };
+        let strict_crossing = |current: WorldPosition| -> Option<PlannedRoute> {
+            let mut points = vec![current.point];
+            for &p in contacts {
+                if points.last() != Some(&p) {
+                    points.push(p);
+                }
+            }
+            let xyz = points.iter().map(|p| [p.x, p.y, p.z]).collect::<Vec<_>>();
+            let surfaces = nav
+                .route_surfaces_cancellable(current.map, &xyz, stop)
+                .ok()?;
+            if surfaces
+                .iter()
+                .any(|s| s.is_none_or(|s| s.kind != SurfaceKind::Ground))
+            {
+                return None;
+            }
+            let mut plan =
+                planned_route(current.map, request.destination, points, surfaces).ok()?;
+            plan.connector_prefix_len = plan.points.len();
+            plan.exact_connector_terminal = true;
+            plan.replan_at_end = true;
+            let proof = self.checked_ground_horizon(
+                &plan,
+                GroundStaticJoinRequest { current, ..request },
+                stop,
+                allow_step,
+            )?;
+            let mut actual = proof.segment.points().iter();
+            if !contacts
+                .iter()
+                .all(|c| actual.any(|p| checked_horizon_contact_matches(*p, *c)))
+                || !checked_horizon_contact_matches(proof.endpoint.point, exit)
+                || !proof.captured_assets_current()
+            {
+                return None;
+            }
+            let path = proof
+                .segment
+                .points()
+                .iter()
+                .map(|&p| world(current.map, p))
+                .collect::<Vec<_>>();
+            let (label, placement) = self.entrance_context(proof.endpoint, tables);
+            if !crosses_exact_ground_portal(&path, hint.boundary)
+                || label != to_label
+                || (label == LocalEnvironment::Indoor
+                    && placement.as_ref() != Some(&candidate.placement))
+                || self.ground_surface_identity(proof.endpoint)
+                    != Some(candidate.surfaces?[1 - hint.direction])
+                || !site.current(root)
+                || stop()
+            {
+                return None;
+            }
+            Some(proof.segment)
+        };
+        struct Node {
+            pose: WorldPosition,
+            chain: Option<PlannedRoute>,
+            cost: f32,
+        }
+        let mut open = vec![Node {
+            pose: initial,
+            chain: None,
+            cost: 0.,
+        }];
+        let mut seen = vec![(initial.point, self.ground_surface_identity(initial))];
+        for _ in 0..MAX_EXPANDED {
+            if stop() {
+                return None;
+            }
+            let index = open
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    let score = |n: &Node| n.pose.point.distance(entry) + 0.08 * n.cost;
+                    score(a).total_cmp(&score(b))
+                })?
+                .0;
+            let node = open.swap_remove(index);
+            if node.pose.point.distance(entry) < 9.
+                && let Some(crossing) = strict_crossing(node.pose)
+                && let Some(complete) = join(node.chain.as_ref(), crossing)
+            {
+                return Some(complete);
+            }
+            let heading = (entry.y - node.pose.point.y).atan2(entry.x - node.pose.point.x);
+            for reach in [6., 3.] {
+                for angle in [
+                    0_f32, 30., -30., 60., -60., 90., -90., 120., -120., 150., -150., 180.,
+                ] {
+                    if stop() {
+                        return None;
+                    }
+                    if seen.len() >= MAX_NODES {
+                        break;
+                    }
+                    let (y, x) = (heading + angle.to_radians()).sin_cos();
+                    let point = Vec3::new(
+                        node.pose.point.x + x * reach,
+                        node.pose.point.y + y * reach,
+                        node.pose.point.z,
+                    );
+                    let Ok(via) = self.project_grounded_waypoint_until(
+                        WorldPosition { point, ..node.pose },
+                        stop,
+                    ) else {
+                        continue;
+                    };
+                    let Ok(raw) = self.plan_route_cancellable(node.pose, via.point, stop) else {
+                        continue;
+                    };
+                    let leg_request = GroundStaticJoinRequest {
+                        current: node.pose,
+                        destination: via.point,
+                        acceptable_range: 0.1,
+                        ..request
+                    };
+                    let Some(proof) =
+                        self.checked_ground_horizon(&raw, leg_request, stop, allow_step)
+                    else {
+                        continue;
+                    };
+                    let next = proof.endpoint;
+                    let Some(surface) = proof
+                        .segment
+                        .checked_segment_surfaces()
+                        .and_then(|s| *s.last()?)
+                        .filter(|s| s.kind == SurfaceKind::Ground)
+                        .map(|s| s.identity)
+                    else {
+                        continue;
+                    };
+                    if next.point.distance(initial.point) > 20.
+                        || seen
+                            .iter()
+                            .any(|(p, s)| *s == Some(surface) && p.distance(next.point) < 1.)
+                        || !proof.captured_assets_current()
+                        || self.entrance_context(next, tables).0 != from_label
+                    {
+                        continue;
+                    }
+                    let Some(chain) = join(node.chain.as_ref(), proof.segment) else {
+                        continue;
+                    };
+                    seen.push((next.point, Some(surface)));
+                    open.push(Node {
+                        pose: next,
+                        chain: Some(chain),
+                        cost: node.cost + node.pose.point.distance(next.point),
+                    });
+                }
+            }
+        }
+        None
+    }
+
     /// Propose a finite checked approach toward a current verified passage,
     /// keeping the caller's real objective and authority. No unsupported
     /// segment or predicted continuation is installed. This is only a
@@ -1219,11 +1434,45 @@ impl MovementController {
         let (_, blocked) = self.preview_ground_bypass_candidate(&raw, approach, false, stop);
         if let Some(blocked) = blocked {
             // Keep the exact static-blocker prerequisite.
-            let result = self
+            if let Some(result) = self
                 .plan_local_bypass_admitted(&blocked, stop, &allow_step, |_| true, admit)
                 .ok()
-                .flatten()?;
-            return selected(&result.plan);
+                .flatten()
+                && let Some(plan) = selected(&result.plan)
+            {
+                return Some(plan);
+            }
+            return self.plan_connected_portal_approach(
+                request,
+                hint,
+                site,
+                candidate,
+                tables,
+                stop,
+                &allow_step,
+                &allow_route,
+                &reverses,
+            );
+        }
+        // The permissive ordinary preview can accept a non-Clear step
+        // even where the strict physical replay has an actual static blocker.
+        // That is a search trigger only; it cannot authorize any step.
+        if direct_blocked
+            && diagnostic.step_geometry.as_ref().is_some_and(|e| {
+                e["static_clearance"] == "blocked" && e["static_blocker"].is_string()
+            })
+        {
+            return self.plan_connected_portal_approach(
+                request,
+                hint,
+                site,
+                candidate,
+                tables,
+                stop,
+                &allow_step,
+                &allow_route,
+                &reverses,
+            );
         }
         // Missing support is not a positive static collision. Only probe
         // the existing independently checked progress-connector mechanism.

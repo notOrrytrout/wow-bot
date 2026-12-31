@@ -771,6 +771,7 @@ struct RollingHorizonState {
     prepared: Option<wow_navigation::CheckedGroundHorizon>,
     incumbent: Option<PublishedHorizonIncumbent>,
     protect_retained_turn: bool,
+    retreat_origin: Option<Vec3>,
     // A short exact seam residual is dispatched only once per revision.
     residual_dispatch: Option<Box<CheckedEndpointResidualDispatch>>,
     // Monotonic skipped contact reservation within this exact revision.
@@ -1308,6 +1309,37 @@ struct AdmittedGroundHorizon {
 }
 
 impl AdmittedGroundHorizon {
+    /// Only for the result of plan_blocked_departure_with_retreat. A typed
+    /// retreat already required a single lateral step away from the blocker
+    /// and two independently checked successors, including both seams.
+    fn checked_turning_departure(
+        trail: &ground_history::Trail,
+        proof: wow_navigation::CheckedGroundHorizon,
+    ) -> Option<Self> {
+        if !proof
+            .prepared
+            .as_ref()
+            .is_some_and(|h| h.prepared.is_some())
+        {
+            return Self::history_checked(trail, proof, false, false);
+        }
+        let points = proof.segment.points();
+        if points.len() != 2
+            || !trail.reverses_recent_departure(points)
+            || trail.returns_checked_horizon(points)
+            || !ground_candidate::checked_chain_assets_current(&proof)
+        {
+            return None;
+        }
+        Some(Self {
+            proof,
+            crossing: None,
+            discarded_returning_tail: false,
+            floor_transition: None,
+            turning_departure: true,
+        })
+    }
+
     fn history_checked(
         trail: &ground_history::Trail,
         mut proof: wow_navigation::CheckedGroundHorizon,
@@ -16687,8 +16719,7 @@ impl LaneEngine {
             });
             let stage_receipt = rolling.stage_handoff.as_ref().and_then(|h| h.receipt);
             let mut validate = |mut next: wow_navigation::CheckedGroundHorizon,
-                                stage: Option<StageAdmission>,
-                                guard_turn: bool| {
+                                stage: Option<StageAdmission>| {
                 if stage.as_ref().is_some_and(|e| {
                     !stage_current
                         || !e.matches_receipt(stage_receipt)
@@ -16800,19 +16831,21 @@ impl LaneEngine {
                         return None;
                     }
                 }
-                (!trail.returns_checked_horizon(next.segment.points())
-                    && (!guard_turn || !trail.reverses_recent_departure(next.segment.points())))
-                .then_some(next)
+                // The arrived pose and last observed leg take precedence over
+                // worker timing, candidate family, and projected headings.
+                let points = next.segment.points();
+                (!trail.returns_checked_horizon(points) && !trail.reverses_handoff(points))
+                    .then_some(next)
             };
             let preferred = rolling
                 .prepared
                 .take()
-                .and_then(|p| validate(p, None, protected))
+                .and_then(|p| validate(p, None))
                 .or_else(|| {
                     rolling
                         .stage_prepared
                         .take()
-                        .and_then(|p| validate(p.proof, Some(p.evidence), protected))
+                        .and_then(|p| validate(p.proof, Some(p.evidence)))
                 });
             let using_incumbent = preferred.is_none() && kind.is_some();
             let terminal_incumbent = using_incumbent && (protected || static_prefix);
@@ -16820,7 +16853,7 @@ impl LaneEngine {
                 rolling
                     .incumbent
                     .take()
-                    .and_then(|v| validate(v.proof, None, protected || static_prefix))
+                    .and_then(|v| validate(v.proof, None))
             }) {
                 let route = wow_navigation::Route {
                     points: next.segment.points().to_vec(),
@@ -16884,6 +16917,7 @@ impl LaneEngine {
                                     .flatten(),
                                 incumbent: None,
                                 protect_retained_turn: false,
+                                retreat_origin: None,
                                 residual_dispatch: None,
                                 last_turn_residual_index: 0,
                                 contact_split_index: 0,
@@ -17269,7 +17303,7 @@ impl LaneEngine {
                 // At a mid-leg pose there may be no exact projected history.
                 // Use the last installed edge only to order recovery probes.
                 // This never seeds history, certifies a seam, or admits a route.
-                let incoming_edge = if directed_scope
+                let incoming_edge = if movement.horizon_route
                     && projected.is_none()
                     && controller.installed_route_revision() == Some(rolling.revision)
                     && movement
@@ -17413,6 +17447,19 @@ impl LaneEngine {
                     let directed_projected = projected
                         .as_ref()
                         .or(stitched.as_ref().map(|(_, trail)| trail));
+                    // This orders checked candidates at the future endpoint. The
+                    // installed edge is a veto, never an observation or permission.
+                    let reverses_at_seam = |points: &[Vec3]| {
+                        if let Some(history) = directed_projected {
+                            history.reverses_handoff(points)
+                        } else if points.first() == Some(&endpoint.point)
+                            && let Some(delta) = incoming_edge
+                        {
+                            wow_navigation::route_reverses_heading(points, delta)
+                        } else {
+                            trail.reverses_recent_departure(points)
+                        }
+                    };
                     let directed_optional_budget = if stitched.is_some() {
                         stitch_optional_budget.unwrap_or(Duration::ZERO)
                     } else {
@@ -17595,11 +17642,7 @@ impl LaneEngine {
                                     has_incumbent: bool| {
                         let mut tried_feedback = false;
                         let mut proof = None;
-                        let mut reverse_fallback: Option<(
-                            wow_navigation::GroundCandidateScore,
-                            wow_navigation::CheckedGroundHorizon,
-                        )> = None;
-                        let mut tie = 0_usize;
+                        let mut saw_reversal = false;
                         let mut generated = 0usize;
                         let mut checked_count = 0usize;
                         let began = started_at.elapsed();
@@ -17655,14 +17698,7 @@ impl LaneEngine {
                             })) {
                                 return false;
                             }
-                            // The incoming heading at the future seam also applies
-                            // to a full retained hint. Keep a checked retreat as fallback.
-                            let points = next.segment.points();
-                            let reverses = directed_projected.unwrap_or(&trail)
-                                .reverses_recent_departure(points)
-                                || (directed_projected.is_none()
-                                    && points.first() == Some(&endpoint.point)
-                                    && incoming_edge.is_some_and(|delta| wow_navigation::route_reverses_heading(points, delta)));
+                            let reverses = reverses_at_seam(next.segment.points());
                             if let Some(logger) = candidate_logger.as_ref() {
                                 logger.record(DiagnosticStream::Navigation, candidate_lane, "movement_recovery_departure", serde_json::json!({
                                     "movement_id": candidate_scope.movement, "future_seam": endpoint,
@@ -17672,23 +17708,10 @@ impl LaneEngine {
                                 }));
                             }
                             if reverses {
-                                let score = wow_navigation::GroundCandidateScore::from_points(
-                                    next.segment.points(),
-                                    endpoint.point,
-                                    request.destination,
-                                    next.segment.requires_replan_at_end(),
-                                    false,
-                                    true,
-                                    tie,
-                                );
-                                tie += 1;
-                                if reverse_fallback
-                                    .as_ref()
-                                    .is_none_or(|(best, _)| score.is_better_than(best))
-                                {
-                                    reverse_fallback = Some((score, next));
-                                }
-                                return tie >= 4;
+                                // The physical escape that proves a necessary retreat
+                                // is considered separately by the foreground planner.
+                                saw_reversal = true;
+                                return false;
                             }
                             proof = Some(next);
                             true
@@ -17696,12 +17719,12 @@ impl LaneEngine {
                         if let Some(logger) = candidate_logger.as_ref() {
                             logger.record(DiagnosticStream::Navigation,candidate_lane,"movement_horizon_recovery_search",
                                 serde_json::json!({"revision":candidate_scope.installed_revision,"generated":generated,
-                                    "checked":checked_count,"prepared":proof.is_some(),"retreat":reverse_fallback.is_some(),
+                                    "checked":checked_count,"prepared":proof.is_some(),"retreat":saw_reversal,
                                     "started_us":began.as_micros(),"ended_us":started_at.elapsed().as_micros(),
                                     "stopped":stop(),"cancelled":worker_token.is_cancelled(),"extended":extended,
                                     "directed":directed_scope,"projected":directed_projected.is_some()}));
                         }
-                        proof.or_else(|| reverse_fallback.map(|(_, next)| next))
+                        proof
                     };
                     let ordinary = || {
                         let hint = if let Some(candidates) = vision_opening {
@@ -17754,7 +17777,8 @@ impl LaneEngine {
                         };
                         checked(&hint, &initial_cancelled, ordinary_family)
                     };
-                    let mut next = ordinary();
+                    let mut next = ordinary()
+                        .filter(|candidate| !reverses_at_seam(candidate.segment.points()));
                     let protected =
                         next.as_ref()
                             .zip(projected.as_ref())
@@ -18657,6 +18681,16 @@ impl LaneEngine {
                     );
                     match result {
                         Ok(Ok((destination, plan, used_recovery_hint, departure, horizon))) => {
+                            let retreat_origin = horizon
+                                .as_ref()
+                                .filter(|a| {
+                                    a.turning_departure
+                                        && a.proof
+                                            .prepared
+                                            .as_ref()
+                                            .is_some_and(|h| h.prepared.is_some())
+                                })
+                                .and_then(|a| a.proof.segment.points().first().copied());
                             if horizon
                                 .as_ref()
                                 .is_some_and(|proof| proof.turning_departure)
@@ -19047,6 +19081,7 @@ impl LaneEngine {
                                             prepared: replan_at_end.then_some(prepared).flatten(),
                                             incumbent: None,
                                             protect_retained_turn,
+                                            retreat_origin,
                                             residual_dispatch: None,
                                             last_turn_residual_index: 0,
                                             contact_split_index: 0,
@@ -20251,6 +20286,61 @@ impl LaneEngine {
                             }));
                         }
                     };
+                    let progress_onward =
+                        |source: EvidenceSource,
+                         plan: &wow_navigation::PlannedRoute,
+                         proof: &mut AdmittedGroundHorizon,
+                         stop: &(dyn Fn() -> bool + Sync)| {
+                            if source != EvidenceSource::ProgressConnector {
+                                return true;
+                            }
+                            let scope = ground_candidate::CandidateScope {
+                                request: wow_navigation::GroundStaticJoinRequest {
+                                    context: ordinary_preview_context
+                                        .expect("ordinary horizon scope"),
+                                    current: route_start,
+                                    destination,
+                                    maximum_step: preview_step,
+                                    acceptable_range,
+                                    use_3d_arrival,
+                                },
+                                movement: movement_id,
+                                work: candidate_work_id,
+                                installed_revision: observation_revision,
+                            };
+                            let initial = wow_navigation::GroundCandidateObservation::from_checked(
+                                scope.request,
+                                Some(&proof.proof),
+                                None,
+                                false,
+                            );
+                            let admitted = ground_candidate::admit_progress_connector_onward(
+                                &worker_controller,
+                                scope,
+                                &mut proof.proof,
+                                &trail,
+                                &planning_ground_risk,
+                                combat_danger.is_none(),
+                                stop,
+                            );
+                            if (!admitted
+                                || matches!(
+                                    initial.continuation,
+                                    wow_navigation::GroundObservedContinuation::KnownNegative(_)
+                                ))
+                                && let Some(logger) = &diagnostics
+                            {
+                                logger.record(DiagnosticStream::Navigation,lane,
+                                    "movement_progress_connector_continuation",
+                                    serde_json::json!({
+                                    "movement_id":movement_id,"origin":route_start,"goal":destination,
+                                    "raw":plan.rejection_identity(),"initial":initial,
+                                    "admitted":admitted,"actual_install_required":true,
+                                    "evidence":observe_candidate(source,Some(proof),None,false).map(|e|e.summary())
+                                }));
+                            }
+                            admitted
+                        };
                     let ensure_horizon =
                         |plan: &wow_navigation::PlannedRoute,
                          cancel: &(dyn Fn() -> bool + Sync),
@@ -20276,12 +20366,14 @@ impl LaneEngine {
                                 reason: "route_prefix_no_positive_horizon",
                                 error: RoutePlanError::NoCheckedHorizon,
                             };
-                            if let Some((_, _, proof)) = candidate_horizons.borrow().iter().find(
-                                |(candidate, crossing, _)| {
+                            if let Some((_, _, proof)) = candidate_horizons
+                                .borrow_mut()
+                                .iter_mut()
+                                .find(|(candidate, crossing, _)| {
                                     candidate.same_admission_candidate(plan)
                                         && *crossing == allow_crossing
-                                },
-                            ) {
+                                })
+                            {
                                 if let Some(logger) = &diagnostics {
                                     logger.record(DiagnosticStream::Navigation,lane,"movement_shared_candidate_cache_attempt",serde_json::json!({
                                         "movement_id":movement_id,"raw":plan.rejection_identity(),
@@ -20289,7 +20381,9 @@ impl LaneEngine {
                                         "decision_applied":false,"cached":true
                                     }));
                                 }
-                                return if proof.is_some() {
+                                return if proof.as_mut().is_some_and(|proof| {
+                                    progress_onward(source, plan, proof, cancel)
+                                }) {
                                     Ok(())
                                 } else {
                                     Err(reject())
@@ -20300,7 +20394,7 @@ impl LaneEngine {
                                 wow_navigation::GroundHorizonDiagnostic::default();
                             let mut policy_rejection = None;
                             let raw_repeats = allow_crossing && trail.returns(plan.points());
-                            let proof = worker_controller
+                            let mut proof = worker_controller
                                 .checked_ground_horizon_observed(
                                     plan,
                                     wow_navigation::GroundStaticJoinRequest {
@@ -20412,8 +20506,16 @@ impl LaneEngine {
                                     wow_navigation::NavigationError::RoutePlanningCancelled.into(),
                                 );
                             }
-                            let accepted = proof.is_some();
-                            if !accepted
+                            let physically_checked = proof.is_some();
+                            let accepted = proof
+                                .as_mut()
+                                .is_some_and(|proof| progress_onward(source, plan, proof, cancel));
+                            if source == EvidenceSource::ProgressConnector && cancel() {
+                                return Err(
+                                    wow_navigation::NavigationError::RoutePlanningCancelled.into(),
+                                );
+                            }
+                            if !physically_checked
                                 // A raw history veto may only be reconsidered
                                 // by a positive crossing certificate. Do not
                                 // expose its unadmitted separation witness.
@@ -20792,7 +20894,13 @@ impl LaneEngine {
                                 | RoutePlanError::SeparationBlocked(_) => {
                                     horizon_rejected.set(true)
                                 }
-                                RoutePlanError::Integrity(reason) => invalid_route = Some(reason),
+                                // A rejected optional waypoint cannot invalidate an independent
+                                // blocked ordinary route or its checked recovery candidates.
+                                RoutePlanError::Integrity(reason) => {
+                                    if candidate_via.is_none() || !ordinary_static_rejected.get() {
+                                        invalid_route = Some(reason);
+                                    }
+                                }
                                 RoutePlanError::Navigation(error) => last_error = Some(error),
                             }
                         },
@@ -21332,13 +21440,90 @@ impl LaneEngine {
                             late_transition = Some(transition);
                         }
                     }
-                    if selected.is_none()
+                    // A recently checked vision opening may have a safe first
+                    // strip but no onward proof. Do not let it suppress the
+                    // already available exact ordinary obstruction witness.
+                    // Compare only in the existing ordinary recovery scope;
+                    // specialized routes and already-ready choices retain priority.
+                    let competing_vision = (selected_family == EvidenceSource::VisionVia
+                        && combat_danger.is_none()
+                        && via.is_none()
+                        && !ingress_active
+                        && matches!(search_detour, SearchDetour::Direct)
+                        && ordinary_static_rejected.get()
+                        && !ground_effect_blocked
+                        && invalid_route.is_none())
+                    .then(|| {
+                        let context = ordinary_preview_context?;
+                        let (_, incumbent) = selected.as_ref()?;
+                        let scope = ground_candidate::CandidateScope {
+                            request: wow_navigation::GroundStaticJoinRequest {
+                                context,
+                                current: route_start,
+                                destination,
+                                maximum_step: preview_step,
+                                acceptable_range,
+                                use_3d_arrival,
+                            },
+                            movement: movement_id,
+                            work: candidate_work_id,
+                            installed_revision: observation_revision,
+                        };
+                        let mut cache = candidate_horizons.borrow_mut();
+                        let admitted = cache
+                            .iter_mut()
+                            .find(|(plan, crossing, _)| {
+                                !*crossing && plan.same_admission_candidate(incumbent)
+                            })?
+                            .2
+                            .as_mut()?;
+                        let evidence = ground_candidate::CandidateEvidence::observe(
+                            scope,
+                            EvidenceSource::VisionVia,
+                            Some(&admitted.proof),
+                            admitted.crossing.is_some()
+                                || admitted.floor_transition.is_some()
+                                || admitted.turning_departure,
+                            &trail,
+                            &planning_ground_risk,
+                        );
+                        if !evidence.has_unverified_vision_tail()
+                            || !admitted.proof.captured_assets_current()
+                        {
+                            return None;
+                        }
+                        let stop = || worker_token.is_cancelled() || !optional_work.take();
+                        if let Some(onward) = ground_candidate::verified_onward(
+                            &worker_controller,
+                            scope,
+                            &admitted.proof,
+                            &trail,
+                            &planning_ground_risk,
+                            true,
+                            &stop,
+                        ) {
+                            admitted.proof = onward;
+                        }
+                        (!stop()).then_some((scope, admitted.proof.clone()))
+                    })
+                    .flatten();
+                    if (selected.is_none() || competing_vision.is_some())
                         && ordinary_static_rejected.get()
                         && !ingress_active
                         && !ground_effect_blocked
                         && invalid_route.is_none()
                         && let Some(blocked) = blocked_ordinary.borrow().as_ref()
                     {
+                        let bypass_stopped = || {
+                            worker_token.is_cancelled()
+                                || (competing_vision.is_some() && !optional_work.take())
+                        };
+                        let candidate_stop: &(dyn Fn() -> bool + Sync) =
+                            if competing_vision.is_some() {
+                                &bypass_stopped
+                            } else {
+                                &cancelled
+                            };
                         let denied = std::cell::RefCell::new(Vec::<serde_json::Value>::new());
                         let reverse_incumbent = std::cell::RefCell::new(
                             None::<(
@@ -21349,14 +21534,14 @@ impl LaneEngine {
                         let reverse_tie = std::cell::Cell::new(0_usize);
                         let bypass = worker_controller.plan_local_bypass_admitted(
                             blocked,
-                            &|| worker_token.is_cancelled(),
+                            &bypass_stopped,
                             safe_step,
                             safe_route,
                             |plan| {
                                 let raw_returns = trail.returns(plan.points());
                                 // Prepare before reading the cache. The checked departure
                                 // can differ from the raw connector on the first visit.
-                                let rejected = ensure_horizon(plan, &cancelled, true, EvidenceSource::StaticBypass).is_err();
+                                let rejected = ensure_horizon(plan, candidate_stop, true, EvidenceSource::StaticBypass).is_err();
                                 let reverses_departure =
                                     trail.reverses_recent_departure(plan.points())
                                         || candidate_horizons.borrow().iter().any(
@@ -21379,6 +21564,41 @@ impl LaneEngine {
                                     } else {
                                         Some("horizon_rejected")
                                     }
+                                } else if let Some((scope, ref incumbent)) = competing_vision {
+                                    // Optional comparison: an incomparable or cancelled
+                                    // bypass cannot replace the existing checked vision strip.
+                                    let mut cache = candidate_horizons.borrow_mut();
+                                    let preferred = cache.iter_mut()
+                                        .find(|(candidate, crossing, _)| {
+                                            *crossing && candidate.same_admission_candidate(plan)
+                                        })
+                                        .and_then(|(_, _, admitted)| admitted.as_mut())
+                                        .is_some_and(|admitted| {
+                                            if reverses_departure || candidate_stop()
+                                                || admitted.crossing.is_some()
+                                                || admitted.floor_transition.is_some()
+                                                || admitted.turning_departure
+                                            { return false; }
+                                            let Some(onward)=ground_candidate::verified_onward(&worker_controller,scope,&admitted.proof,&trail,&planning_ground_risk,true,candidate_stop) else {return false;};
+                                            admitted.proof=onward;
+                                            let evidence = ground_candidate::CandidateEvidence::observe(
+                                                scope, EvidenceSource::StaticBypass, Some(&admitted.proof),
+                                                false, &trail, &planning_ground_risk,
+                                            );
+                                            let preferred = !candidate_stop()
+                                                && ground_candidate::checked_chain_assets_current(&admitted.proof)
+                                                && ground_candidate::better_onward(&worker_controller,scope.request,incumbent,&admitted.proof,candidate_stop);
+                                            if let Some(logger) = &diagnostics {
+                                                logger.record(DiagnosticStream::Navigation,lane,
+                                                    "movement_verified_static_onward_comparison",serde_json::json!({
+                                                    "movement_id":movement_id,"origin":route_start,"goal":destination,
+                                                    "incumbent":wow_navigation::GroundCandidateObservation::from_checked(scope.request,Some(incumbent),None,false),"challenger":evidence.summary(),
+                                                    "prefer_bypass":preferred,"actual_install_required":true
+                                                }));
+                                            }
+                                            preferred
+                                        });
+                                    if preferred { None } else { Some("no_stronger_checked_continuation") }
                                 } else if reverses_departure {
                                     if diagnostics.is_some() {
                                         log_pair(reverse_incumbent.borrow().as_ref().and_then(|(_,old)|observe_cached(old,EvidenceSource::StaticBypass,Some(true))),
@@ -21425,7 +21645,28 @@ impl LaneEngine {
                                     true
                                 }
                             },
-                        )?;
+                        );
+                        // Optional bounded work can fail without erasing a selected
+                        // checked route. The ordinary no-candidate search retains
+                        // its original error and cancellation semantics.
+                        let bypass = if competing_vision.is_some() {
+                            bypass.ok().flatten().filter(|bypass| {
+                                !candidate_stop()
+                                    && candidate_horizons.borrow().iter().any(
+                                        |(candidate, crossing, admitted)| {
+                                            *crossing
+                                                && candidate.same_admission_candidate(&bypass.plan)
+                                                && admitted.as_ref().is_some_and(|a| {
+                                                    ground_candidate::checked_chain_assets_current(
+                                                        &a.proof,
+                                                    )
+                                                })
+                                        },
+                                    )
+                            })
+                        } else {
+                            bypass?
+                        };
                         let bypass = bypass.or_else(|| {
                             reverse_incumbent.into_inner().map(|(_, plan)| {
                                 wow_navigation::CheckedLocalBypass { plan, via: None }
@@ -21442,6 +21683,8 @@ impl LaneEngine {
                             selected_family = EvidenceSource::StaticBypass;
                             local_bypass = true;
                             "accepted"
+                        } else if competing_vision.is_some() {
+                            "retained_checked_vision"
                         } else {
                             "no_bypass"
                         };
@@ -21639,7 +21882,7 @@ impl LaneEngine {
                             },
                             retreat,
                         ) && let Some(mut admitted) =
-                            AdmittedGroundHorizon::history_checked(&trail, proof, false, false)
+                            AdmittedGroundHorizon::checked_turning_departure(&trail, proof)
                         {
                             interruption()?;
                             admitted.turning_departure = true;
@@ -22138,6 +22381,19 @@ impl LaneEngine {
             .unwrap_or(BASE_RUN_SPEED_YARDS_PER_SECOND);
         let maximum_step =
             movement_step_distance(run_speed, movement.last_step, step_started_at, locomotion);
+        // The early tick tolerance must not split a single, proved retreat
+        // across two dispatches. Only the normal elapsed step budget can pay
+        // for the reserved first contact.
+        if let Some(rolling) = movement.rolling_horizon.as_ref()
+            && rolling.retreat_origin == Some(player.point)
+            && player.point.distance(rolling.endpoint.point) > maximum_step
+            && movement.last_step.is_some_and(|last| {
+                step_started_at.saturating_duration_since(last) < MOVEMENT_STEP_INTERVAL
+            })
+        {
+            self.pending_movement = Some(movement);
+            return true;
+        }
         if movement.short_recovery.is_some()
             && (self.state.authoritative.position.moving || self.pending_facing.is_some())
         {
@@ -22534,6 +22790,13 @@ impl LaneEngine {
             Ok(Some(step)) => {
                 if movement.horizon_route || rolling_continuation.is_some() {
                     let matches = self.movement_controller.as_ref().is_some_and(|controller| {
+                        if let Some(rolling) = movement.rolling_horizon.as_ref()
+                            && rolling.retreat_origin.is_some()
+                            && (rolling.retreat_origin != Some(player.point)
+                                || rolling.endpoint.point != step.next)
+                        {
+                            return false;
+                        }
                         if let Some((context, evidence)) = rolling_continuation.as_ref() {
                             controller.rolling_ground_step_matches(
                                 evidence,
@@ -34383,12 +34646,8 @@ fn prove_necessary_ground_retreat(
         Option<wow_navigation::CheckedGroundHorizon>,
     )>::new());
     let allow_step = |from, to| risk.allows_step(from, to);
-    let candidate = controller.plan_local_connector_admitted(
-        next_request,
-        stopped,
-        &|| false,
-        allow_step,
-        |raw| {
+    let candidate =
+        controller.plan_retreat_successor_admitted(next_request, stopped, allow_step, |raw| {
             if stopped() {
                 return false;
             }
@@ -34404,7 +34663,7 @@ fn prove_necessary_ground_retreat(
                     controller.checked_ground_horizon(raw, next_request, stopped, allow_step)?;
                 let points = second.segment.points();
                 if projected.returns_checked_horizon(points)
-                    || projected.reverses_recent_departure(points)
+                    || projected.reverses_handoff(points)
                     || points
                         .iter()
                         .skip(1)
@@ -34438,7 +34697,7 @@ fn prove_necessary_ground_retreat(
                     };
                     let p = third.segment.points();
                     if projected_next.returns_checked_horizon(p)
-                        || projected_next.reverses_recent_departure(p)
+                        || projected_next.reverses_handoff(p)
                         || p.iter()
                             .skip(1)
                             .any(|point| point.distance(request.current.point) < 0.6)
@@ -34467,8 +34726,7 @@ fn prove_necessary_ground_retreat(
                 .borrow_mut()
                 .push((raw.clone(), if accepted { proof } else { None }));
             accepted
-        },
-    )?;
+        })?;
     if stopped() {
         return None;
     }
@@ -77061,6 +77319,124 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires WOW_TEST_DATA terrain, MMAP and VMAP"]
+    async fn ordinary_handoff_rechecks_early_prepared_and_late_incumbent_against_arrival() {
+        for incumbent in [false, true] {
+            for reverse in [false, true] {
+                Box::pin(check_arrived_handoff(incumbent, reverse)).await;
+            }
+        }
+    }
+
+    async fn check_arrived_handoff(incumbent: bool, reverse: bool) {
+        let RollingHorizonFixture {
+            mut engine,
+            controller,
+            mut movement,
+            mut player,
+            destination,
+            ..
+        } = rolling_horizon_fixture(
+            Vec3::new(-8908.877, -133.39398, 80.49638),
+            Vec3::new(-8947.64, -132.319, 83.7199),
+            false,
+        );
+        let mode = wow_navigation::LocomotionMode::Ground;
+        let context = engine
+            .ordinary_ground_prefix_context(&movement, mode)
+            .unwrap();
+        let risk = engine.ground_route_risk(&movement, mode);
+        let rolling = movement.rolling_horizon.as_mut().unwrap();
+        let revision = rolling.revision;
+        let seam = rolling.endpoint;
+        let hint = rolling.hint.as_ref().expect("checked route has a suffix");
+        let proof = controller
+            .checked_ground_horizon(
+                hint,
+                wow_navigation::GroundStaticJoinRequest {
+                    context,
+                    current: seam,
+                    destination: destination.point,
+                    maximum_step: 0.7,
+                    acceptable_range: 5.,
+                    use_3d_arrival: true,
+                },
+                &|| false,
+                |from, to| risk.allows_step(from, to),
+            )
+            .expect("independent geometry-checked successor");
+        if !incumbent {
+            rolling.prepared = Some(proof.clone()); // ready before reaching the seam
+        }
+        let mut incoming = player.point;
+        for _ in 0..128 {
+            if controller.local_connector_end_reached(player, destination.point) {
+                break;
+            }
+            incoming = player.point;
+            let next = controller
+                .next_step_with_3d_arrival(player, destination.point, 5., mode, true)
+                .unwrap()
+                .unwrap()
+                .next;
+            assert!(controller.positively_checked_ground_step(player, next));
+            player.point = next;
+        }
+        assert!(controller.local_connector_end_reached(player, destination.point));
+        engine.state.authoritative.position.player = Some(player);
+        let mut probe = proof.clone();
+        assert!(controller.rebase_checked_ground_horizon(&mut probe, player));
+        // Model a late observed displacement into the seam from the other side.
+        // Do not give the worker a predicted copy of that history.
+        let prior = if reverse {
+            probe.segment.points()[1]
+        } else {
+            incoming
+        };
+        let trail = engine.ground_history.trail(&movement, context);
+        trail.observe(prior);
+        trail.observe(player.point);
+        assert!(!trail.returns_checked_horizon(probe.segment.points()));
+        assert_eq!(trail.reverses_handoff(probe.segment.points()), reverse);
+        if incumbent {
+            movement.rolling_horizon.as_mut().unwrap().incumbent =
+                Some(PublishedHorizonIncumbent {
+                    proof,
+                    kind: PublishedHorizonKind::OrdinaryDirected,
+                });
+        }
+        let outcome = Box::pin(engine.prepare_rolling_horizon(
+            &mut movement,
+            player,
+            mode,
+            &risk,
+            true,
+            true,
+        ))
+        .await;
+        if reverse {
+            assert_eq!(outcome, RollingHorizonOutcome::StopAtExhaustedSeam);
+            assert_eq!(controller.installed_route_revision(), Some(revision));
+        } else {
+            assert_eq!(outcome, RollingHorizonOutcome::Continue);
+            assert_ne!(controller.installed_route_revision(), Some(revision));
+            let next = controller
+                .next_step_with_3d_arrival(player, destination.point, 5., mode, true)
+                .unwrap()
+                .unwrap()
+                .next;
+            assert!(controller.positively_checked_ground_step(player, next));
+            assert!(
+                !wow_navigation::route_reverses_heading(
+                    &[player.point, next],
+                    (player.point.x - prior.x, player.point.y - prior.y),
+                ),
+                "actual first outgoing step must not reverse the last incoming step"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires WOW_TEST_DATA terrain, MMAP and VMAP"]
     async fn rolling_horizon_prepares_and_installs_only_at_actual_checked_seam() {
         Box::pin(assert_healthy_rolling_horizons(
             Vec3::new(-8908.877, -133.39398, 80.49638),
@@ -78555,6 +78931,7 @@ mod tests {
             prepared: None,
             incumbent: None,
             protect_retained_turn: false,
+            retreat_origin: None,
             residual_dispatch: None,
             last_turn_residual_index: 0,
             contact_split_index: 0,
@@ -78989,6 +79366,7 @@ mod tests {
                 prepared: None,
                 incumbent: None,
                 protect_retained_turn: false,
+                retreat_origin: None,
                 residual_dispatch: None,
                 last_turn_residual_index: 0,
                 contact_split_index: 0,
@@ -79025,6 +79403,7 @@ mod tests {
             prepared: None,
             incumbent: None,
             protect_retained_turn: false,
+            retreat_origin: None,
             residual_dispatch: None,
             last_turn_residual_index: 0,
             contact_split_index: 0,

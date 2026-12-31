@@ -255,6 +255,19 @@ impl CandidateEvidence {
                         && Some(key.from) == self.observation.endpoint)
     }
 
+    /// A fresh ordinary vision candidate has no verified continuation yet.
+    /// Keep it independently usable while comparing an exact static bypass.
+    pub(super) fn has_unverified_vision_tail(self) -> bool {
+        self.source == CandidateSource::VisionVia
+            && self.admits_ordinary_incumbent()
+            && self.observation.checked_strips == 1
+            && matches!(
+                self.observation.continuation,
+                GroundObservedContinuation::Unknown(GroundContinuationUnknown::NotExamined)
+                    | GroundObservedContinuation::KnownNegative(_)
+            )
+    }
+
     fn is_checked(self) -> bool {
         self.admissibility == CandidateAdmissibility::Checked
             && self.observation.checked_strips > 0
@@ -355,6 +368,309 @@ pub(super) fn compare(incumbent: &CandidateEvidence, challenger: &CandidateEvide
         };
     }
     keep(ComparisonReason::IncomparableKeepIncumbent)
+}
+
+/// The existing checked first strip remains useful when its continuation
+/// is simply unknown. A typed, current negative is not an unexamined hint.
+fn progress_connector_without_negative(outcome: GroundObservedContinuation) -> bool {
+    matches!(
+        outcome,
+        GroundObservedContinuation::Arrived
+            | GroundObservedContinuation::PositiveTail
+            | GroundObservedContinuation::Unknown(
+                GroundContinuationUnknown::NotExamined | GroundContinuationUnknown::Incomplete
+            )
+    )
+}
+
+/// A progress connector's known-negative continuation cannot be hidden by
+/// truncating the same prefix. Require an independently checked departure
+/// from the actual blocked contact, distinct from its rejected first leg.
+fn checked_chain_departure_from_negative(
+    mut leg: &CheckedGroundHorizon,
+    negative: wow_navigation::GroundKnownNegativeKey,
+) -> bool {
+    for _ in 0..4 {
+        if leg.segment.points().first() == Some(&negative.from.point)
+            && leg
+                .segment
+                .points()
+                .get(1)
+                .is_some_and(|p| *p != negative.to && *p != negative.from.point)
+        {
+            return true;
+        }
+        let Some(next) = leg.prepared.as_deref() else {
+            return false;
+        };
+        leg = next;
+    }
+    false
+}
+
+/// Prepare an ordinary successor from the exact endpoint, not from the raw
+/// end of a mesh hint. Projected history only vetoes this candidate; the
+/// installed cursor must still reach and rebase at the real seam.
+/// This search uses the caller's existing worker budget and never authorizes
+/// a separating step or transfers a blocker to the present actor position.
+pub(super) fn verified_onward(
+    controller: &wow_navigation::MovementController,
+    scope: CandidateScope,
+    first: &CheckedGroundHorizon,
+    trail: &Trail,
+    risk: &GroundRouteRisk,
+    allow_local_alternate: bool,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<CheckedGroundHorizon> {
+    let request = scope.request;
+    let initial = GroundCandidateObservation::from_checked(request, Some(first), None, stop());
+    if initial.checked_strips != 1
+        || !first.segment.requires_replan_at_end()
+        || !first.captured_assets_current()
+        || stop()
+    {
+        return None;
+    }
+    let key = match initial.continuation {
+        GroundObservedContinuation::KnownNegative(key)
+            if key.from == first.endpoint
+                && controller.candidate_continuation_assets_current(
+                    request,
+                    first,
+                    initial.continuation,
+                ) =>
+        {
+            Some(key)
+        }
+        GroundObservedContinuation::Unknown(GroundContinuationUnknown::NotExamined) => None,
+        _ => return None,
+    };
+    let allowed = |from, next| risk.allows_step(from, next);
+    let valid = |chain: &CheckedGroundHorizon| {
+        let e = CandidateEvidence::observe(
+            scope,
+            CandidateSource::Ordinary,
+            Some(chain),
+            false,
+            trail,
+            risk,
+        );
+        !stop()
+            && e.admits_ordinary_incumbent()
+            && e.observation.checked_strips >= 2
+            && key.is_none_or(|k| checked_chain_departure_from_negative(chain, k))
+            && matches!(
+                e.observation.continuation,
+                GroundObservedContinuation::Arrived | GroundObservedContinuation::PositiveTail
+            )
+            && controller.candidate_continuation_assets_current(
+                request,
+                chain,
+                e.observation.continuation,
+            )
+    };
+    let mut prepared = first.clone();
+    if controller.prepare_ground_continuation(&mut prepared, request, stop, allowed)
+        && valid(&prepared)
+    {
+        return Some(prepared);
+    }
+    if !allow_local_alternate || stop() {
+        return None;
+    }
+    let projected = trail.projected_exact_suffix(
+        first.segment.points(),
+        request.current.point,
+        first.endpoint.point,
+    )?;
+    let next_request = GroundStaticJoinRequest {
+        current: first.endpoint,
+        ..request
+    };
+    let mut found = None;
+    controller.local_ground_alternate(next_request, stop, |raw| {
+        if stop()
+            || projected.returns(raw.points())
+            || !risk.allows_route(next_request.current, raw.points())
+        {
+            return false;
+        }
+        let Some(next) = controller.checked_ground_horizon(raw, next_request, stop, allowed) else {
+            return false;
+        };
+        if next
+            .segment
+            .points()
+            .get(1)
+            .is_none_or(|&p| !projected.allows_replacement_step(first.endpoint.point, p))
+        {
+            return false;
+        }
+        let mut chain = first.clone();
+        chain.prepared = Some(Box::new(next));
+        if !valid(&chain) {
+            return false;
+        }
+        found = Some(chain);
+        true
+    });
+    found.filter(|_| !stop())
+}
+
+/// Compare confirmed onward chains using the existing directed portal cost
+/// at their checked endpoint. The graph is used only to rank strict proofs;
+/// an unresolved or equal comparison keeps the previous checked candidate.
+pub(super) fn better_onward(
+    controller: &wow_navigation::MovementController,
+    request: GroundStaticJoinRequest,
+    old: &CheckedGroundHorizon,
+    new: &CheckedGroundHorizon,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> bool {
+    let endpoint = |first: &CheckedGroundHorizon| {
+        let a = GroundCandidateObservation::from_checked(request, Some(first), None, stop());
+        let p = a.endpoint?;
+        if !matches!(
+            a.continuation,
+            GroundObservedContinuation::Arrived | GroundObservedContinuation::PositiveTail
+        ) || !controller.candidate_continuation_assets_current(request, first, a.continuation)
+        {
+            return None;
+        }
+        let mut leg = Some(first);
+        let mut cost = 0.;
+        let mut surface = None;
+        let mut here = request.current;
+        while let Some(h) = leg {
+            cost += h.segment.measurements(here)?.planned_polyline.three_d_yards;
+            here = h.endpoint;
+            surface = h
+                .segment
+                .checked_segment_surfaces()?
+                .last()
+                .copied()
+                .flatten();
+            leg = h.prepared.as_deref();
+        }
+        // The graph is indexed by mesh height. The strict strip contains
+        // both the physical endpoint and the exact asset-backed MMAP surface.
+        // Use the mesh reference for topology only. It never changes a step.
+        let surface = surface?;
+        let mesh = super::Vec3 {
+            z: surface.height,
+            ..p.point
+        };
+        if controller.ground_surface_identity(p) != Some(surface.identity)
+            || controller.ground_surface_identity(wow_domain::WorldPosition { point: mesh, ..p })
+                != Some(surface.identity)
+        {
+            return None;
+        }
+        Some((mesh, cost, a.continuation))
+    };
+    let Some((target, prefix, outcome)) = endpoint(new) else {
+        return false;
+    };
+    let observed = GroundCandidateObservation::from_checked(request, Some(old), None, stop());
+    if observed.checked_strips == 1 && old.captured_assets_current() && !stop() {
+        match observed.continuation {
+            GroundObservedContinuation::Unknown(GroundContinuationUnknown::NotExamined) => {
+                return true;
+            }
+            GroundObservedContinuation::KnownNegative(_) => {
+                return controller.candidate_continuation_assets_current(
+                    request,
+                    old,
+                    observed.continuation,
+                );
+            }
+            _ => {}
+        }
+    }
+    let Some((other, previous, before)) = endpoint(old) else {
+        return false;
+    };
+    if outcome == GroundObservedContinuation::Arrived
+        || before == GroundObservedContinuation::Arrived
+    {
+        return !stop() && outcome == GroundObservedContinuation::Arrived && before != outcome;
+    }
+    let ranked = controller.rank_goal_openings(
+        request.current,
+        request.destination,
+        request.acceptable_range,
+        None,
+        &[other, target],
+        stop,
+    );
+    let remaining = |point| {
+        ranked
+            .iter()
+            .find(|r| {
+                r.point == point
+                    && r.connection == wow_navigation::detour::GoalConnection::Connected
+            })?
+            .connected_route_cost
+    };
+    remaining(other)
+        .zip(remaining(target))
+        .is_some_and(|(a, b)| b < a && b + prefix < a + previous)
+        && !stop()
+        && checked_chain_assets_current(old)
+        && checked_chain_assets_current(new)
+}
+
+/// Ordinary progress connectors may keep an unknown tail, but must not take
+/// ownership merely to walk to a *known* blocked seam. A future negative
+/// witness never authorizes the specialized recovery at the current pose.
+pub(super) fn admit_progress_connector_onward(
+    controller: &wow_navigation::MovementController,
+    scope: CandidateScope,
+    proof: &mut CheckedGroundHorizon,
+    trail: &Trail,
+    risk: &GroundRouteRisk,
+    allow_local_alternate: bool,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> bool {
+    let initial =
+        GroundCandidateObservation::from_checked(scope.request, Some(proof), None, stop());
+    let GroundObservedContinuation::KnownNegative(_) = initial.continuation else {
+        return progress_connector_without_negative(initial.continuation);
+    };
+    if !controller.candidate_continuation_assets_current(scope.request, proof, initial.continuation)
+    {
+        return false;
+    }
+    // Do not erase the captured negative or add predicted steps to actual
+    // history. Only independently checked, distinct onward movement can
+    // supersede the negative in this candidate's cache.
+    let Some(prepared) = verified_onward(
+        controller,
+        scope,
+        proof,
+        trail,
+        risk,
+        allow_local_alternate,
+        stop,
+    ) else {
+        return false;
+    };
+    *proof = prepared;
+    true
+}
+
+pub(super) fn checked_chain_assets_current(mut first: &CheckedGroundHorizon) -> bool {
+    // Match the existing continuation preparation/observation limit.
+    for _ in 0..4 {
+        if !first.captured_assets_current() {
+            return false;
+        }
+        let Some(next) = first.prepared.as_deref() else {
+            return true;
+        };
+        first = next;
+    }
+    false
 }
 
 /// Scoped preference for an already published ordinary rolling incumbent.
@@ -1664,6 +1980,335 @@ mod tests {
             from: scope().request.current,
             to: Vec3::new(1.5, 2., 3.),
         })
+    }
+
+    #[test]
+    fn progress_connector_preserves_unknown_and_positive_but_rejects_typed_negative() {
+        for outcome in [
+            GroundObservedContinuation::Arrived,
+            GroundObservedContinuation::PositiveTail,
+            GroundObservedContinuation::Unknown(GroundContinuationUnknown::NotExamined),
+            GroundObservedContinuation::Unknown(GroundContinuationUnknown::Incomplete),
+        ] {
+            assert!(progress_connector_without_negative(outcome));
+        }
+        let GroundObservedContinuation::KnownNegative(base) = known() else {
+            panic!()
+        };
+        for kind in [
+            GroundKnownNegativeKind::StaticBlocked,
+            GroundKnownNegativeKind::SeparationOnly,
+            GroundKnownNegativeKind::LoadedSupportHole,
+        ] {
+            assert!(!progress_connector_without_negative(
+                GroundObservedContinuation::KnownNegative(GroundKnownNegativeKey { kind, ..base })
+            ));
+        }
+        assert!(!progress_connector_without_negative(
+            GroundObservedContinuation::Cancelled
+        ));
+        assert!(!progress_connector_without_negative(
+            GroundObservedContinuation::Unknown(GroundContinuationUnknown::ScopeMismatch)
+        ));
+    }
+
+    fn recorded_asset_controller() -> wow_navigation::MovementController {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        wow_navigation::MovementController::new_with_mmaps_and_vmaps(
+            wow_navigation::TerrainSampler::new(root.join("maps")).unwrap(),
+            root.join("mmaps"),
+            root.join("vmaps"),
+        )
+        .unwrap()
+        .with_maximum_step(0.7)
+    }
+
+    #[test]
+    #[ignore = "requires deployed WOW_TEST_DATA maps, MMAP and VMAP"]
+    fn recorded_progress_connector_requires_distinct_onward_from_separation_only() {
+        let controller = recorded_asset_controller();
+        // Coldridge 2160, archived combined trace sequence 721. Reconstruct
+        // the same generated ordinary progress connector with the real assets.
+        let origin = WorldPosition {
+            map: 0,
+            point: Vec3::new(-6068.7944, 44.66323, 409.68066),
+            orientation: -0.24110784,
+        };
+        let request = GroundStaticJoinRequest {
+            current: origin,
+            destination: Vec3::new(-5590.81, -523.344, 399.735),
+            acceptable_range: 3.75,
+            use_3d_arrival: true,
+            maximum_step: 0.7,
+            ..scope().request
+        };
+        let scope = CandidateScope { request, ..scope() };
+        let risk = GroundRouteRisk::default();
+        let mut trail = Trail::default();
+        trail.observe(Vec3::new(-6069.4536, 44.825317, 409.52814));
+        trail.observe(origin.point);
+        let chosen = controller
+            .plan_progress_connector_with_history(
+                request,
+                &|| false,
+                |_, _| true,
+                |plan| {
+                    plan.points().len() == 15
+                        && plan.points().last().is_some_and(|p| {
+                            p.distance(Vec3::new(-6_063.676, 38.580376, 407.69217)) < 0.02
+                        })
+                },
+                |_| false,
+            )
+            .expect("the archived connector is still generated");
+        let proof = controller
+            .checked_ground_horizon(&chosen, request, &|| false, |from, to| {
+                risk.allows_step(from, to)
+            })
+            .expect("recorded safe first strip");
+        let before = GroundCandidateObservation::from_checked(request, Some(&proof), None, false);
+        let GroundObservedContinuation::KnownNegative(key) = before.continuation else {
+            panic!("expected recorded negative continuation, got {before:?}");
+        };
+        assert_eq!(key.kind, GroundKnownNegativeKind::SeparationOnly);
+        assert_eq!(before.checked_strips, 1);
+        assert!(
+            key.from
+                .point
+                .distance(Vec3::new(-6067.8013, 43.482582, 408.71158))
+                < 0.02
+        );
+        assert!(controller.candidate_continuation_assets_current(
+            request,
+            &proof,
+            before.continuation
+        ));
+        // A positive checked first strip cannot reacquire the route through
+        // repeated admission without changed onward evidence.
+        for _ in 0..2 {
+            let mut attempted = proof.clone();
+            assert!(!admit_progress_connector_onward(
+                &controller,
+                scope,
+                &mut attempted,
+                &trail,
+                &risk,
+                true,
+                &|| false,
+            ));
+            assert_eq!(
+                GroundCandidateObservation::from_checked(request, Some(&attempted), None, false),
+                before,
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires deployed WOW_TEST_DATA maps, MMAP and VMAP"]
+    fn recorded_reachable_seam_selects_a_strictly_clear_distinct_step_after_replanning() {
+        let controller = recorded_asset_controller();
+        // Coldridge 2160, fixed-budget move 376. Reconstruct
+        // the same generated ordinary progress connector with the real assets.
+        let origin = WorldPosition {
+            map: 0,
+            point: Vec3::new(-6068.36, 44.619324, 409.8183),
+            orientation: -0.076818235,
+        };
+        let request = GroundStaticJoinRequest {
+            current: origin,
+            destination: Vec3::new(-5590.81, -523.344, 399.735),
+            acceptable_range: 3.75,
+            use_3d_arrival: true,
+            maximum_step: 0.7,
+            ..scope().request
+        };
+        let scope = CandidateScope { request, ..scope() };
+        let risk = GroundRouteRisk::default();
+        let mut trail = Trail::default();
+        trail.observe(Vec3::new(-6068.7627, 44.65033, 409.68497));
+        trail.observe(origin.point);
+        let chosen = controller
+            .plan_progress_connector_with_history(
+                request,
+                &|| false,
+                |_, _| true,
+                |plan| {
+                    plan.points().len() == 16
+                        && plan.points().last().is_some_and(|p| {
+                            p.distance(Vec3::new(-6063.2114, 38.49613, 407.6536)) < 0.02
+                        })
+                },
+                |_| false,
+            )
+            .expect("the archived connector is still generated");
+        let proof = controller
+            .checked_ground_horizon(&chosen, request, &|| false, |from, to| {
+                risk.allows_step(from, to)
+            })
+            .expect("recorded safe first strip");
+        let before = GroundCandidateObservation::from_checked(request, Some(&proof), None, false);
+        let GroundObservedContinuation::KnownNegative(key) = before.continuation else {
+            panic!("expected recorded negative continuation, got {before:?}");
+        };
+        assert_eq!(key.kind, GroundKnownNegativeKind::SeparationOnly);
+        assert_eq!(before.checked_strips, 1);
+        assert!(
+            key.from
+                .point
+                .distance(Vec3::new(-6067.619, 43.738983, 409.01294))
+                < 0.02
+        );
+        assert!(controller.candidate_continuation_assets_current(
+            request,
+            &proof,
+            before.continuation
+        ));
+        // Resubmit the same raw connector under two distinct planning jobs.
+        // Neither job may dispatch the known separation-only edge.
+        for attempt in 0..2 {
+            let scope = CandidateScope {
+                work: scope.work + attempt,
+                installed_revision: controller.installed_route_revision(),
+                ..scope
+            };
+            let mut attempted = controller
+                .checked_ground_horizon(&chosen, request, &|| false, |a, b| risk.allows_step(a, b))
+                .unwrap();
+            assert_eq!(
+                GroundCandidateObservation::from_checked(request, Some(&attempted), None, false)
+                    .continuation,
+                GroundObservedContinuation::KnownNegative(key)
+            );
+            assert!(admit_progress_connector_onward(
+                &controller,
+                scope,
+                &mut attempted,
+                &trail,
+                &risk,
+                true,
+                &|| false
+            ));
+            let next = attempted
+                .prepared
+                .as_deref_mut()
+                .expect("independent departure");
+            assert_eq!(next.segment.points()[0], key.from.point);
+            assert_ne!(next.segment.points()[1], key.to);
+            assert!(controller.rebase_checked_ground_horizon(next, key.from));
+            assert!(next.captured_assets_current());
+            controller.install_checked_horizon_route(next.segment.clone(), key.from.point);
+            let step = controller
+                .next_step_with_3d_arrival(
+                    key.from,
+                    request.destination,
+                    request.acceptable_range,
+                    wow_navigation::LocomotionMode::Ground,
+                    request.use_3d_arrival,
+                )
+                .unwrap()
+                .unwrap();
+            assert!(controller.strictly_clear_ground_step(key.from, step.next));
+            assert_ne!(step.next, key.to);
+            assert_ne!(step.next, key.from.point);
+        }
+        let mut cancelled = proof.clone();
+        assert!(!admit_progress_connector_onward(
+            &controller,
+            scope,
+            &mut cancelled,
+            &trail,
+            &risk,
+            true,
+            &|| true
+        ));
+        assert!(cancelled.prepared.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires deployed WOW_TEST_DATA maps, MMAP and VMAP"]
+    fn recorded_durnan_uses_checked_onward_cost_not_the_first_vision_strip() {
+        let c = recorded_asset_controller();
+        let start = WorldPosition {
+            map: 0,
+            point: Vec3::new(-6_137.428, 385.7798, 395.5425),
+            orientation: 0.,
+        };
+        let request = GroundStaticJoinRequest {
+            current: start,
+            destination: Vec3::new(-6_058.379, 385.14322, 393.05124),
+            ..scope().request
+        };
+        let scope = CandidateScope { request, ..scope() };
+        let mut trail = Trail::default();
+        trail.observe(Vec3::new(-6_138.407_7, 385.75897, 395.54248));
+        trail.observe(Vec3::new(-6_137.708, 385.77383, 395.5425));
+        trail.observe(start.point);
+        let risk = GroundRouteRisk::default();
+        let stop = || false;
+        let checked = |p: &wow_navigation::PlannedRoute| {
+            c.checked_ground_horizon(p, request, &stop, |a, b| risk.allows_step(a, b))
+        };
+        let ordinary = c
+            .plan_route_cancellable(start, request.destination, &stop)
+            .unwrap();
+        let blocked = c
+            .preview_ground_bypass_candidate(&ordinary, request, false, &stop)
+            .1
+            .unwrap();
+        // The normal corrected vision worker proposed this opening at road move 93.
+        let vision = c
+            .plan_ground_route_via(
+                start,
+                Vec3::new(-6_127.58, 384.0433, 395.54333),
+                request.destination,
+                &stop,
+            )
+            .unwrap();
+        let bypass = c
+            .plan_local_bypass_admitted(
+                &blocked,
+                &stop,
+                |a, b| risk.allows_step(a, b),
+                |p| risk.allows_route(start, p.points()),
+                |p| checked(p).is_some(),
+            )
+            .unwrap()
+            .unwrap()
+            .plan;
+        let vision = checked(&vision).unwrap();
+        let bypass = checked(&bypass).unwrap();
+        for leg in [&vision, &bypass] {
+            assert_eq!(
+                GroundCandidateObservation::from_checked(request, Some(leg), None, false)
+                    .continuation,
+                GroundObservedContinuation::Unknown(GroundContinuationUnknown::NotExamined)
+            );
+        }
+        assert!(!better_onward(&c, request, &vision, &bypass, &stop));
+        let vision = verified_onward(&c, scope, &vision, &trail, &risk, true, &stop).unwrap();
+        let bypass = verified_onward(&c, scope, &bypass, &trail, &risk, true, &stop).unwrap();
+        assert!(better_onward(&c, request, &vision, &bypass, &stop));
+        assert!(!better_onward(&c, request, &bypass, &vision, &stop));
+        assert!(!better_onward(&c, request, &vision, &vision, &stop));
+        assert!(!better_onward(&c, request, &vision, &bypass, &|| true));
+        let wrong = GroundStaticJoinRequest {
+            current: WorldPosition { map: 1, ..start },
+            ..request
+        };
+        assert!(!better_onward(&c, wrong, &vision, &bypass, &stop));
+        c.install_checked_horizon_route(bypass.segment.clone(), start.point);
+        let step = c
+            .next_step_with_3d_arrival(
+                start,
+                request.destination,
+                request.acceptable_range,
+                wow_navigation::LocomotionMode::Ground,
+                request.use_3d_arrival,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(c.strictly_clear_ground_step(start, step.next));
+        assert!(trail.allows_replacement_step(start.point, step.next));
     }
 
     #[test]

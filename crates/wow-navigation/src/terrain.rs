@@ -52,7 +52,19 @@ impl TerrainSampler {
     pub fn ground_height(&self, map: u32, x: f32, y: f32) -> Result<f32, NavigationError> {
         let path = map_tile_path(&self.maps_dir, map, x, y)?;
         let tile = self.tile(path)?;
-        tile.height(x, y)
+        tile.1.height(x, y)
+    }
+
+    /// Attach the identity of the parsed tile, not a later file at the same path.
+    pub(crate) fn observed_ground_height(
+        &self,
+        map: u32,
+        x: f32,
+        y: f32,
+    ) -> Option<(f32, PathBuf, AssetIdentity)> {
+        let path = map_tile_path(&self.maps_dir, map, x, y).ok()?;
+        let (identity, tile) = self.tile(path.clone()).ok()?;
+        Some((tile.height(x, y).ok()?, path, identity))
     }
 
     pub(crate) fn area_ground(
@@ -66,15 +78,14 @@ impl TerrainSampler {
             position.point.y,
         )
         .ok()?;
-        let identity = asset_identity(&path)?;
-        let tile = self.tile(path.clone()).ok()?;
+        let (identity, tile) = self.tile(path.clone()).ok()?;
         let area = tile.area_at(position.point.x, position.point.y)?;
         let height = tile.height(position.point.x, position.point.y).ok()?;
         (asset_identity(&path) == Some(identity) && area != 0)
             .then_some((area, height, path, identity))
     }
 
-    fn tile(&self, path: PathBuf) -> Result<Arc<TerrainTile>, NavigationError> {
+    fn tile(&self, path: PathBuf) -> Result<CachedTerrainTile, NavigationError> {
         let Some(identity) = asset_identity(&path) else {
             self.tiles
                 .lock()
@@ -88,7 +99,7 @@ impl TerrainSampler {
             .map_err(|_| NavigationError::MissingNavigationData)?
             .get(&path)
             .filter(|(known, _)| *known == identity)
-            .map(|(_, tile)| tile.clone())
+            .cloned()
         {
             return Ok(tile);
         }
@@ -108,7 +119,7 @@ impl TerrainSampler {
             cache.remove(&old);
         }
         cache.insert(path, (identity, tile.clone()));
-        Ok(tile)
+        Ok((identity, tile))
     }
 }
 

@@ -652,6 +652,16 @@ impl Trail {
         wow_navigation::route_reverses_heading(points, delta)
     }
 
+    /// Recheck the outgoing strip against the settled incoming motion. The last
+    /// exact leg matters even when loop history coalesced a short final step.
+    pub(super) fn reverses_handoff(&self, points: &[Vec3]) -> bool {
+        self.reverses_recent_departure(points)
+            || points
+                .first()
+                .zip(points.get(1))
+                .is_some_and(|(&from, &to)| !self.allows_replacement_step(from, to))
+    }
+
     pub(super) fn returns_checked_horizon(&self, points: &[Vec3]) -> bool {
         if self.repeats_failure(points)
             || (points.len() >= 3
@@ -1185,6 +1195,33 @@ mod tests {
             let forward = Vec3::new(current.x + 0.5, current.y, current.z);
             assert!(trail.allows_replacement_step(current, forward));
             assert!(trail.allows_replacement_step(forward, next));
+        }
+    }
+
+    #[test]
+    fn handoff_rejects_recorded_switchback_steps_without_rejecting_forward_exit() {
+        let p = |x, y| Vec3::new(x, y, 0.);
+        // Outgoing contacts in the switchback replay, sequences 161 and 172.
+        for (prior, seam, next) in [
+            (
+                p(22.298294, -47.915733),
+                p(21.897274, -47.793755),
+                p(22.52685, -47.53194),
+            ),
+            (
+                p(25.729412, -46.200127),
+                p(25.770138, -46.18319),
+                p(25.129105, -45.968815),
+            ),
+        ] {
+            let mut trail = Trail::default();
+            trail.observe(prior);
+            trail.observe(seam);
+            trail.observe(seam); // A status update does not erase the incoming leg.
+            assert!(!trail.returns_checked_horizon(&[seam, next]));
+            assert!(trail.reverses_handoff(&[seam, next]));
+            let forward = p(2. * seam.x - prior.x, 2. * seam.y - prior.y);
+            assert!(!trail.reverses_handoff(&[seam, forward]));
         }
     }
 

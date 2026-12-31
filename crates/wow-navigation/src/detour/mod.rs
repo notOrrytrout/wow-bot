@@ -87,8 +87,8 @@ pub use vision::{
     VisionDirectionalEvidence, VisionDirectionalReason, VisionOriginSupport,
 };
 pub(crate) use vision::{
-    VISION_COLLISION_PROBE_LIMIT, VISION_ORIGIN_GROUND_TOLERANCE, local_segment_points,
-    local_vision_points, observed_ground_height, supplemental_vision_mask, vision_probe_index,
+    VISION_COLLISION_PROBE_LIMIT, local_segment_points, local_vision_points,
+    observed_ground_height, supplemental_vision_mask, vision_probe_index,
 };
 
 /// Semantic endpoint involved in a navigation projection failure.

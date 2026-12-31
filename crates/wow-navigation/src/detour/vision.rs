@@ -13,6 +13,7 @@ pub struct LocalGeometrySample {
     pub(super) asset_evidence: Option<Vec<(std::path::PathBuf, crate::terrain::AssetIdentity)>>,
     pub points: Vec<LocalSurfaceSample>,
     // Identity of the very same selected support sample, not another floor query.
+    pub(crate) unsupported_corner: Option<Vec3>,
     pub(crate) exact_surfaces: Vec<Option<super::surface::RouteSurface>>,
 }
 
@@ -31,6 +32,7 @@ impl LocalGeometrySample {
             sampled_at,
             asset_evidence: None,
             points,
+            unsupported_corner: None,
             exact_surfaces: Vec::new(),
         }
     }
@@ -76,6 +78,9 @@ impl LocalGeometrySample {
             || self.points.iter().any(|point| !point.available)
         {
             return LocalRouteAssessment::Unknown;
+        }
+        if self.unsupported_corner.is_some() {
+            return LocalRouteAssessment::UnsafeDrop;
         }
         // Only a single interior rasterization seam between two distinct,
         // available polygons at the same floor height (<= 0.25 yd delta) is
@@ -238,6 +243,8 @@ impl RouteVisionEvidence {
 pub struct LocalVisionFrame {
     /// Selected MMAP reference plane, kept separate from actual body pose.
     pub surface_anchor_z: Option<f32>,
+    /// Physical contact at the observed feet; never use the mesh offset as grade.
+    pub physical_anchor_z: Option<f32>,
     /// Distinguishes missing/ambiguous surface, offset, and independent support.
     pub origin_support: VisionOriginSupport,
     pub origin: WorldPosition,
@@ -247,7 +254,11 @@ pub struct LocalVisionFrame {
     /// changed sources cannot be treated as valid local evidence.
     pub assets: Option<crate::VisionAssetEvidence>,
     pub cells: [[VisionCell; VISION_COLUMNS]; VISION_ROWS],
+    /// Completed surveys have measured near contact heights and independent far mesh heights.
     pub ground_heights: [[Option<f32>; VISION_COLUMNS]; VISION_ROWS],
+    /// Original mesh support, including cells outside the bounded static sweep.
+    /// This is only advisory; it cannot establish grade, clearance or a remembered obstruction.
+    pub mesh_heights: [[Option<f32>; VISION_COLUMNS]; VISION_ROWS],
     /// Independent swept static-body evidence for near-field observations.
     pub static_clearance: [[StaticClearance; VISION_COLUMNS]; VISION_ROWS],
     pub center_clearance_yards: f32,
@@ -378,6 +389,17 @@ impl LocalVisionFrame {
         let Some(points) = local_vision_points(self.origin, self.facing) else {
             return Vec::new();
         };
+        // Compare a physical endpoint to the physical anchor, or an unprobed
+        // mesh endpoint to the mesh anchor. Preserve the support-only planner
+        // hint beyond the finite static sweep without calling it verified.
+        let height_and_anchor = |row: usize, column: usize| {
+            self.ground_heights[row][column]
+                .map(|z| (z, self.near_height_anchor()))
+                .or_else(|| {
+                    (!require_static)
+                        .then_some((self.mesh_heights[row][column]?, self.surface_anchor_z?))
+                })
+        };
         let depth = |column: usize| {
             (0..NEAR_VISION_ROWS)
                 .take_while(|&row| {
@@ -387,11 +409,8 @@ impl LocalVisionFrame {
                         } else {
                             self.static_clearance[row][column] != StaticClearance::Blocked
                         })
-                        && self.ground_heights[row][column].is_some_and(|height| {
-                            height.is_finite()
-                                && (height - self.surface_anchor_z.unwrap_or(self.origin.point.z))
-                                    .abs()
-                                    <= SAME_FLOOR_TOLERANCE
+                        && height_and_anchor(row, column).is_some_and(|(height, anchor)| {
+                            height.is_finite() && (height - anchor).abs() <= SAME_FLOOR_TOLERANCE
                         })
                 })
                 .count()
@@ -415,7 +434,7 @@ impl LocalVisionFrame {
                 let preview = [column - 1, column]
                     .into_iter()
                     .map(|ray| {
-                        let anchor = self.ground_heights[shared - 1][column]?;
+                        let anchor = self.mesh_heights[shared - 1][column]?;
                         let mut count = 0;
                         for row in NEAR_VISION_ROWS..VISION_ROWS {
                             match self.cells[row][ray] {
@@ -467,7 +486,7 @@ impl LocalVisionFrame {
                 Some(Vec3::new(
                     point[0],
                     point[1],
-                    self.ground_heights[row][column]?,
+                    height_and_anchor(row, column)?.0,
                 ))
             })
             .collect()
@@ -620,7 +639,7 @@ impl LocalVisionFrame {
         if !self.verified_center_blocked() {
             return None;
         }
-        let anchor = self.surface_anchor_z.unwrap_or(self.origin.point.z);
+        let anchor = self.near_height_anchor();
         let directions = self.directional_evidence();
         let blocked_exit = |column: usize| {
             matches!(
@@ -719,8 +738,7 @@ impl LocalVisionFrame {
                 signed_elevation_trend_yards: None,
                 samples,
             };
-            hint.signed_elevation_trend_yards =
-                hint.elevation_trend(self.surface_anchor_z.unwrap_or(self.origin.point.z));
+            hint.signed_elevation_trend_yards = hint.elevation_trend(self.near_height_anchor());
             candidates.push((
                 shared_depth,
                 high - low,
@@ -774,7 +792,8 @@ impl LocalVisionFrame {
         if anchor.point.distance(self.origin.point) > 0.05 {
             let (row, column) = self.fan_cell(anchor.point, VISION_ROWS)?;
             if self.cells[row][column] != VisionCell::Clear
-                || !self.ground_heights[row][column]
+                || !self
+                    .advisory_height(row, column)
                     .is_some_and(|height| (height - anchor.point.z).abs() <= SAME_FLOOR_TOLERANCE)
             {
                 return None;
@@ -945,7 +964,7 @@ impl LocalVisionFrame {
                     }
                 }
                 match cell.map(|(row, column)| {
-                    (self.cells[row][column], self.ground_heights[row][column])
+                    (self.cells[row][column], self.advisory_height(row, column))
                 }) {
                     Some((VisionCell::Clear, Some(height)))
                         if height.is_finite()
@@ -1020,6 +1039,21 @@ impl LocalVisionFrame {
         Some((row, column))
     }
 
+    // Positive mesh support remains useful to advisory ranking. Static body
+    // checks and obstacle history read ground_heights directly and never use
+    // this fallback. An attempted but unverified contact has an Unknown cell.
+    fn advisory_height(&self, row: usize, column: usize) -> Option<f32> {
+        self.ground_heights[row][column].or(self.mesh_heights[row][column])
+    }
+
+    // Verified near samples use contact Z. Retain the independent MMAP plane
+    // in surface_anchor_z for diagnostics and mesh continuity.
+    fn near_height_anchor(&self) -> f32 {
+        self.physical_anchor_z
+            .or(self.surface_anchor_z)
+            .unwrap_or(self.origin.point.z)
+    }
+
     /// Ground support metrics remain separate from static body clearance.
     pub(crate) fn refresh_support_clearance(&mut self) {
         let clearance = |column: usize| {
@@ -1032,10 +1066,11 @@ impl LocalVisionFrame {
             .clone()
             .map(clearance)
             .fold(VISION_NEAR_RANGE_YARDS, f32::min);
-        self.left_clearance_yards = (0..*CENTER_COLUMNS.start())
+        // Fan columns increase counterclockwise in world XY.
+        self.right_clearance_yards = (0..*CENTER_COLUMNS.start())
             .map(clearance)
             .fold(0., f32::max);
-        self.right_clearance_yards = (*CENTER_COLUMNS.end() + 1..VISION_COLUMNS)
+        self.left_clearance_yards = (*CENTER_COLUMNS.end() + 1..VISION_COLUMNS)
             .map(clearance)
             .fold(0., f32::max);
     }
@@ -1093,9 +1128,6 @@ impl LocalVisionFrame {
         let selected_height = observed_ground_height(&surfaces[0]);
         let (origin_height, origin_support) = match selected_height {
             None => (None, VisionOriginSupport::MissingOrAmbiguous),
-            Some(height) if (height - origin.point.z).abs() <= VISION_ORIGIN_GROUND_TOLERANCE => {
-                (Some(height), VisionOriginSupport::Navmesh)
-            }
             Some(height)
                 if verified_contact_z.is_some_and(|contact| {
                     crate::vmap::FloorCache::contact_matches_pose(contact, origin.point)
@@ -1103,6 +1135,9 @@ impl LocalVisionFrame {
                 }) =>
             {
                 (Some(height), VisionOriginSupport::VerifiedContact)
+            }
+            Some(height) if (height - origin.point.z).abs() <= VISION_ORIGIN_GROUND_TOLERANCE => {
+                (Some(height), VisionOriginSupport::Navmesh)
             }
             Some(_) => (None, VisionOriginSupport::OffsetUnverified),
         };
@@ -1159,6 +1194,8 @@ impl LocalVisionFrame {
         }
         let mut frame = Self {
             surface_anchor_z: origin_height,
+            physical_anchor_z: verified_contact_z
+                .filter(|_| origin_support == VisionOriginSupport::VerifiedContact),
             origin_support,
             origin,
             facing,
@@ -1169,6 +1206,7 @@ impl LocalVisionFrame {
             right_clearance_yards: 0.,
             cells,
             ground_heights,
+            mesh_heights: ground_heights,
             static_clearance: [[StaticClearance::Unknown; VISION_COLUMNS]; VISION_ROWS],
             drop_ahead,
         };
@@ -1652,6 +1690,31 @@ mod tests {
     }
 
     #[test]
+    fn reported_sides_match_physical_heading_without_reordering_columns() {
+        let mut survey = frame(&vec![
+            observe(Some(origin().point.z), true);
+            VISION_PROBE_COUNT
+        ]);
+        for row in 0..NEAR_VISION_ROWS {
+            for col in 0..VISION_COLUMNS {
+                if col > VISION_COLUMNS / 2 && radius(row) > 2. {
+                    survey.cells[row][col] = VisionCell::Unknown;
+                }
+            }
+        }
+        for facing in [-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2] {
+            survey.facing = facing;
+            survey.refresh_support_clearance();
+            assert_eq!(
+                (survey.left_clearance_yards, survey.right_clearance_yards),
+                (2., 12.)
+            );
+            let rays = survey.directional_evidence();
+            assert!(rays[0].heading < facing && rays[VISION_COLUMNS - 1].heading > facing);
+        }
+    }
+
+    #[test]
     fn independently_supported_mesh_offset_keeps_actual_pose_and_rejects_unknown() {
         let pose = origin();
         let surfaces = vec![observe(Some(pose.point.z + 1.04), true); VISION_PROBE_COUNT];
@@ -1678,6 +1741,13 @@ mod tests {
         assert_eq!(supported.surface_anchor_z, Some(pose.point.z + 1.04));
         assert!(supported.ranked_verified_openings().is_empty());
         supported.static_clearance = [[StaticClearance::Clear; VISION_COLUMNS]; VISION_ROWS];
+        assert!(
+            supported.ranked_verified_openings().is_empty(),
+            "body clearance alone cannot turn an offset mesh into physical support"
+        );
+        for heights in supported.ground_heights.iter_mut().take(NEAR_VISION_ROWS) {
+            heights.fill(Some(pose.point.z));
+        }
         assert!(!supported.ranked_verified_openings().is_empty());
         let stacked = vec![observe(Some(pose.point.z + 3.), true); VISION_PROBE_COUNT];
         let rejected = LocalVisionFrame::from_observations(
@@ -2089,6 +2159,52 @@ mod tests {
         let short = [Vec3::new(21., -10., 5.)];
         let short = f.assess_route(f.sampled_at, current, 0., &short).unwrap();
         assert!(!alternative.preference_over(short));
+    }
+
+    #[test]
+    fn unprobed_mesh_continuation_remains_advisory_without_becoming_a_contact() {
+        let pose = origin();
+        let mesh_z = pose.point.z + 0.75;
+        let surfaces = vec![observe(Some(mesh_z), true); VISION_PROBE_COUNT];
+        let mut survey = LocalVisionFrame::from_observations(
+            pose,
+            0.,
+            Instant::now(),
+            &surfaces,
+            2.5,
+            Some(pose.point.z),
+        )
+        .unwrap();
+        for heights in survey.ground_heights.iter_mut().take(NEAR_VISION_ROWS) {
+            heights.fill(None);
+        }
+        let center = VISION_COLUMNS / 2;
+        survey.static_clearance[0][center] = StaticClearance::Blocked;
+        for row in 0..4 {
+            for col in [center + 3, center + 4] {
+                survey.static_clearance[row][col] = StaticClearance::Clear;
+                survey.ground_heights[row][col] = Some(pose.point.z);
+            }
+        }
+        let supported = survey
+            .supported_continuation_hint(&survey.connected_corridors())
+            .unwrap();
+        assert_eq!(supported.z, mesh_z, "unprobed hint retains the mesh height");
+        assert!(!survey.ranked_verified_openings().contains(&supported));
+        assert_eq!(
+            survey.static_clearance[4][center + 3],
+            StaticClearance::Unknown
+        );
+        assert_eq!(survey.ground_heights[4][center + 3], None);
+        for col in [center + 3, center + 4] {
+            survey.cells[4][col] = VisionCell::Unknown;
+        }
+        assert!(
+            survey
+                .supported_continuation_hint(&survey.connected_corridors())
+                .is_none(),
+            "attempted but unverified physical support must not use the advisory fallback"
+        );
     }
 
     #[test]

@@ -744,6 +744,30 @@ impl FloorCache {
         point: Vec3,
         agent: GroundAgent,
     ) -> Option<f32> {
+        self.complete_support_sample(root, map, point, agent)
+            .flatten()
+    }
+
+    /// A complete search can find no model floor; incomplete or ambiguous
+    /// coverage is not evidence that terrain is the supporting surface.
+    pub(crate) fn verified_support_sample(
+        &mut self,
+        root: &Path,
+        map: u32,
+        point: Vec3,
+        agent: GroundAgent,
+    ) -> Option<Option<f32>> {
+        self.tiled_map(root, map)?;
+        self.complete_support_sample(root, map, point, agent)
+    }
+
+    fn complete_support_sample(
+        &mut self,
+        root: &Path,
+        map: u32,
+        point: Vec3,
+        agent: GroundAgent,
+    ) -> Option<Option<f32>> {
         let result = self.floor_probe(
             root,
             map,
@@ -755,8 +779,10 @@ impl FloorCache {
         if !result.complete || result.ambiguous {
             return None;
         }
-        let contact = result.best?;
-        contact.current().then_some(contact.position.z)
+        match result.best {
+            Some(contact) => contact.current().then_some(Some(contact.position.z)),
+            None => Some(None),
+        }
     }
 
     pub(crate) fn contact_matches_pose(height: f32, pose: Vec3) -> bool {

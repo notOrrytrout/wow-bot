@@ -1070,7 +1070,7 @@ impl LaneEngine {
             "far_angle_start_degrees":-85,"far_angle_step_degrees":10,
             "far_columns":wow_navigation::detour::VISION_FAR_COLUMNS,
             "static_clearance":frame.static_clearance,"origin_support":frame.origin_support,
-            "surface_anchor_z":frame.surface_anchor_z,"verified_opening_count":frame.ranked_verified_openings().len(),
+            "surface_anchor_z":frame.surface_anchor_z,"physical_anchor_z":frame.physical_anchor_z,"verified_opening_count":frame.ranked_verified_openings().len(),
             "origin_provenance":provenance,"connected_corridors":frame.ranked_connected_corridors(),"directional_evidence":frame.directional_evidence(),
             "center_clearance_yards":frame.center_clearance_yards,"left_clearance_yards":frame.left_clearance_yards,
             "right_clearance_yards":frame.right_clearance_yards,"verified_center_blocked":frame.verified_center_blocked(),
@@ -1489,13 +1489,15 @@ mod tests {
         }
         LocalVisionFrame {
             surface_anchor_z: Some(context.origin.point.z),
-            origin_support: wow_navigation::detour::VisionOriginSupport::Navmesh,
+            physical_anchor_z: Some(context.origin.point.z),
+            origin_support: wow_navigation::detour::VisionOriginSupport::VerifiedContact,
             origin: context.origin,
             facing: context.facing,
             sampled_at,
             assets: None,
             cells,
             ground_heights,
+            mesh_heights: ground_heights,
             static_clearance: [[wow_navigation::vmap::StaticClearance::Unknown; VISION_COLUMNS];
                 VISION_ROWS],
             center_clearance_yards: 0.,

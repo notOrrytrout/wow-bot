@@ -35,10 +35,14 @@ struct StaticBlock {
 impl StaticBlock {
     // The whole blocked sample interval must be covered. A short clear
     // approach or a parallel passage cannot disprove a distant obstruction.
-    fn covered_by(self, origin: Vec3, heading: f32, reach: f32, grade: f32) -> bool {
-        if (heading - self.heading).cos() < BLOCK_HEADING_COS
-            || (origin.z - self.start.z).abs() > BLOCK_FLOOR_YARDS
-        {
+    fn covered_by(
+        self,
+        origin: Vec3,
+        heading: f32,
+        reach: f32,
+        height_at: impl Fn(f32) -> Option<f32>,
+    ) -> bool {
+        if (heading - self.heading).cos() < BLOCK_HEADING_COS {
             return false;
         }
         let (sin, cos) = heading.sin_cos();
@@ -46,7 +50,10 @@ impl StaticBlock {
         let across = |point: Vec3| ((point.y - origin.y) * cos - (point.x - origin.x) * sin).abs();
         // Match the candidate height at this sampled interval, not at the
         // distant destination. A planar match alone cannot exclude a ramp.
-        let same_height = |p: Vec3| (origin.z + along(p) * grade - p.z).abs() <= BLOCK_FLOOR_YARDS;
+        let same_height = |p: Vec3| {
+            height_at(along(p).clamp(0., reach))
+                .is_some_and(|z| (z - p.z).abs() <= BLOCK_FLOOR_YARDS)
+        };
         along(self.start) >= -0.01
             && along(self.end) <= reach + 0.01
             && across(self.start) <= BLOCK_LATERAL_YARDS
@@ -59,7 +66,10 @@ impl StaticBlock {
         let dx = point.x - origin.x;
         let dy = point.y - origin.y;
         let reach = dx.hypot(dy);
-        reach > 0. && self.covered_by(origin, dy.atan2(dx), reach, (point.z - origin.z) / reach)
+        reach > 0.
+            && self.covered_by(origin, dy.atan2(dx), reach, |along| {
+                Some(origin.z + along * (point.z - origin.z) / reach)
+            })
     }
 }
 
@@ -111,14 +121,33 @@ impl StaticBlocks {
 
     fn observe(&mut self, frame: &LocalVisionFrame) {
         use wow_navigation::detour::{VISION_NEAR_RADII, VisionCell};
-        let origin = frame.origin.point;
+        let Some(z) = frame.physical_anchor_z else {
+            return;
+        };
+        let origin = Vec3 {
+            z,
+            ..frame.origin.point
+        };
         let rays = frame.directional_evidence();
         // Clear only old evidence, before inserting this scan's obstructions.
         // checked_depth_yards ends at the last contiguous verified clear cell.
         self.segments.retain(|block| {
-            !rays.iter().any(|ray| {
+            !rays.iter().enumerate().any(|(col, ray)| {
                 ray.checked_depth_yards > 0.
-                    && block.covered_by(origin, ray.heading, ray.checked_depth_yards, 0.)
+                    && block.covered_by(origin, ray.heading, ray.checked_depth_yards, |dist| {
+                        let row = VISION_NEAR_RADII.partition_point(|r| *r < dist);
+                        let end = *VISION_NEAR_RADII.get(row)?;
+                        let end_z = frame.ground_heights[row][col]?;
+                        let (start, start_z) = if row == 0 {
+                            (0., origin.z)
+                        } else {
+                            (
+                                VISION_NEAR_RADII[row - 1],
+                                frame.ground_heights[row - 1][col]?,
+                            )
+                        };
+                        Some(start_z + (end_z - start_z) * (dist - start) / (end - start))
+                    })
             })
         });
         for (column, ray) in rays.iter().enumerate() {
@@ -140,11 +169,27 @@ impl StaticBlocks {
             ) {
                 continue;
             }
+            // Never turn a missing/ambiguous floor into a level obstacle at
+            // the observer's Z. Retain the actual endpoints of this interval.
+            let Some(end_z) = frame.ground_heights[row][column] else {
+                continue;
+            };
+            let start_z = if row == 0 {
+                origin.z
+            } else {
+                let Some(z) = frame.ground_heights[row - 1][column] else {
+                    continue;
+                };
+                z
+            };
+            if !start_z.is_finite() || !end_z.is_finite() {
+                continue;
+            }
             let (sin, cos) = ray.heading.sin_cos();
-            let at = |r: f32| Vec3::new(origin.x + cos * r, origin.y + sin * r, origin.z);
+            let at = |r: f32, z: f32| Vec3::new(origin.x + cos * r, origin.y + sin * r, z);
             let block = StaticBlock {
-                start: at(ray.checked_depth_yards),
-                end: at(depth),
+                start: at(ray.checked_depth_yards, start_z),
+                end: at(depth, end_z),
                 heading: ray.heading,
             };
             self.segments.retain(|old| {
@@ -1228,13 +1273,15 @@ mod tests {
         cells[0][VISION_COLUMNS / 2] = middle;
         LocalVisionFrame {
             surface_anchor_z: Some(request.context.origin.point.z),
-            origin_support: wow_navigation::detour::VisionOriginSupport::Navmesh,
+            physical_anchor_z: Some(request.context.origin.point.z),
+            origin_support: wow_navigation::detour::VisionOriginSupport::VerifiedContact,
             origin: request.context.origin,
             facing: request.context.facing,
             sampled_at: request.requested_at,
             assets: None,
             cells,
             ground_heights: [[Some(0.); VISION_COLUMNS]; VISION_ROWS],
+            mesh_heights: [[Some(0.); VISION_COLUMNS]; VISION_ROWS],
             static_clearance: [[wow_navigation::vmap::StaticClearance::Unknown; VISION_COLUMNS];
                 VISION_ROWS],
             center_clearance_yards: if middle == VisionCell::Clear {
@@ -2386,6 +2433,57 @@ mod tests {
         scan.static_clearance[5][0] = StaticClearance::Clear;
         memory.observe(&scan);
         assert!(memory.segments.is_empty());
+    }
+
+    #[test]
+    fn static_block_memory_uses_measured_profile_and_skips_unknown_endpoints() {
+        use wow_navigation::vmap::StaticClearance;
+        let now = Instant::now();
+        let mut history = LocalVisionHistory::default();
+        let request = history.begin_sample(context(now), now).unwrap();
+        let mut scan = frame(request, VisionCell::Clear);
+        let col = VISION_COLUMNS / 2;
+        for row in &mut scan.static_clearance {
+            row.fill(StaticClearance::Clear);
+        }
+        for (row, r) in wow_navigation::detour::VISION_NEAR_RADII
+            .into_iter()
+            .enumerate()
+        {
+            scan.ground_heights[row][col] = Some(r * 0.8);
+        }
+        scan.static_clearance[5][col] = StaticClearance::Blocked;
+        let mut memory = StaticBlocks::default();
+        memory.observe(&scan);
+        let block = *memory.segments.front().unwrap();
+        assert_eq!(block.start, Vec3::new(2., 0., 1.6));
+        assert_eq!(block.end, Vec3::new(3., 0., 2.4));
+        assert!(block.blocks(scan.origin.point, Vec3::new(4., 0., 3.2)));
+        assert!(!block.blocks(scan.origin.point, Vec3::new(4., 0., 0.)));
+        let mut clear = scan.clone();
+        clear.static_clearance[5][col] = StaticClearance::Clear;
+        for row in &mut clear.ground_heights {
+            row[col] = Some(0.);
+        }
+        memory.observe(&clear);
+        assert_eq!(
+            memory.segments.len(),
+            1,
+            "a different floor is not a contradiction"
+        );
+        scan.static_clearance[5][col] = StaticClearance::Clear;
+        memory.observe(&scan);
+        assert!(
+            memory.segments.is_empty(),
+            "matching clear physical profile supersedes obstruction"
+        );
+        scan.cells[5][col] = VisionCell::UnsafeDrop;
+        scan.ground_heights[5][col] = None;
+        memory.observe(&scan);
+        assert!(
+            memory.segments.is_empty(),
+            "an unwitnessed mesh jump must not poison memory"
+        );
     }
 
     #[test]

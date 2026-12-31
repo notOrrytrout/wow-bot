@@ -6556,6 +6556,37 @@ impl MovementController {
         allowed: impl Fn(WorldPosition, Vec3) -> bool,
         admit: impl Fn(&PlannedRoute) -> bool,
     ) -> Option<PlannedRoute> {
+        self.plan_connector_for_departure(
+            request,
+            cancelled,
+            optional_cutoff,
+            allowed,
+            admit,
+            false,
+        )
+    }
+
+    /// Only the typed one-step retreat asks for a fresh join around a floor
+    /// discontinuity. This never turns a floor failure into static evidence.
+    pub fn plan_retreat_successor_admitted(
+        &self,
+        request: GroundStaticJoinRequest,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        allowed: impl Fn(WorldPosition, Vec3) -> bool,
+        admit: impl Fn(&PlannedRoute) -> bool,
+    ) -> Option<PlannedRoute> {
+        self.plan_connector_for_departure(request, cancelled, &|| false, allowed, admit, true)
+    }
+
+    fn plan_connector_for_departure(
+        &self,
+        request: GroundStaticJoinRequest,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        optional_cutoff: &(dyn Fn() -> bool + Sync),
+        allowed: impl Fn(WorldPosition, Vec3) -> bool,
+        admit: impl Fn(&PlannedRoute) -> bool,
+        retreat: bool,
+    ) -> Option<PlannedRoute> {
         let started = Instant::now();
         let work = PlanningWork::default();
         let primary_stopped = || cancelled() || optional_cutoff() || !work.take_checkpoint();
@@ -6568,8 +6599,29 @@ impl MovementController {
         if base.integrity_issue().is_some() {
             return None;
         }
-        let (_, blocked) =
+        let (preview, blocked) =
             self.preview_ground_bypass_candidate(&base, request, false, &primary_stopped);
+        if retreat
+            && let Err(failure) = preview
+            && failure.error == NavigationError::FloorDiscontinuity
+            && !failure.static_obstruction
+            && !primary_stopped()
+        {
+            // The original mesh projection only anchors the rejoin search.
+            // No prefix across the failed floor is inherited or authorized.
+            let anchor = *base.points.first()?;
+            return self.search_join_from_hint(
+                request,
+                &base,
+                (request.current, anchor),
+                None,
+                (started, LocalConnectorSearchProfile::Legacy),
+                cancelled,
+                optional_cutoff,
+                &allowed,
+                &admit,
+            );
+        }
         self.plan_local_connector_from_blocked(
             &blocked?,
             (started, LocalConnectorSearchProfile::Legacy),
@@ -6589,6 +6641,33 @@ impl MovementController {
         allowed: &impl Fn(WorldPosition, Vec3) -> bool,
         admit: &impl Fn(&PlannedRoute) -> bool,
     ) -> Option<PlannedRoute> {
+        let failure = &candidate.failure;
+        self.search_join_from_hint(
+            candidate.request,
+            &candidate.base,
+            failure.segment.filter(|_| failure.static_obstruction)?,
+            failure.measurement,
+            (started, profile),
+            cancelled,
+            optional_cutoff,
+            allowed,
+            admit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_join_from_hint(
+        &self,
+        request: GroundStaticJoinRequest,
+        base: &PlannedRoute,
+        blocked: (WorldPosition, Vec3),
+        measurement: Option<GroundPreviewMeasurement>,
+        (started, profile): (Instant, LocalConnectorSearchProfile),
+        cancelled: &(dyn Fn() -> bool + Sync),
+        optional_cutoff: &(dyn Fn() -> bool + Sync),
+        allowed: &impl Fn(WorldPosition, Vec3) -> bool,
+        admit: &impl Fn(&PlannedRoute) -> bool,
+    ) -> Option<PlannedRoute> {
         let work = PlanningWork::default();
         let expired = || optional_cutoff() || !work.take_checkpoint();
         let stopped = || cancelled() || expired();
@@ -6598,15 +6677,12 @@ impl MovementController {
         // A failed join depends on the exact support, incoming prefix and
         // remaining budget. It cannot veto a different pose in the same cell.
         let result = (|| {
-            let request = candidate.request;
             let start = request.current;
             if primary_stopped() || !request.maximum_step.is_finite() || request.maximum_step <= 0.
             {
                 return None;
             }
-            let base = &candidate.base;
-            let failure = &candidate.failure;
-            let blocked = failure.segment.filter(|_| failure.static_obstruction)?;
+
             let all_targets = local_connector_targets(start.point, &base.points, blocked.1)?;
             let mut targets = all_targets.clone();
             if targets
@@ -6627,7 +6703,7 @@ impl MovementController {
             // The base preview already found a local, confirmed witness. Use
             // positively checked steps up to it as a search seed instead of
             // expanding a grid across a previously checked broad room.
-            let seed_steps = failure.measurement.map_or(0, |measurement| {
+            let seed_steps = measurement.map_or(0, |measurement| {
                 if measurement.checked_arc_yards >= 6. {
                     measurement.checked_steps
                 } else {
@@ -6790,7 +6866,7 @@ impl MovementController {
                 self.positive_base_connector_seed(
                     request,
                     base,
-                    failure.measurement.map_or(0, |m| m.checked_steps),
+                    measurement.map_or(0, |m| m.checked_steps),
                     &stopped,
                     allowed,
                 )
@@ -8874,23 +8950,27 @@ impl MovementController {
                 source = None;
             }
         };
-        // A physical contact may differ from the mesh reference. Require existing
-        // independent WMO support at the actual pose before bridging that offset.
+        // Anchor the sweep to the actual feet, even when the MMAP plane is
+        // within its ordinary origin tolerance. That tolerance is not a slope.
         let verified_contact = surfaces.first().and_then(|surface| {
-            let height = surface.selected_candidate()?.height;
-            if (height - current.point.z).abs() <= crate::detour::VISION_ORIGIN_GROUND_TOLERANCE {
-                return None;
-            }
+            let mesh_z = crate::detour::observed_ground_height(surface)?;
             let agent = navigation.ground_agent(
                 current.map,
                 &[[current.point.x, current.point.y, current.point.z]],
             )?;
             let mut cache = self.floors.try_lock().ok()?;
-            let (value, used) = cache.with_asset_evidence(|cache| {
-                cache.verified_support_height(&self.vmaps_dir, current.map, current.point, agent)
-            });
-            collect(used);
-            value
+            self.survey_ground_contact(
+                &mut cache,
+                current,
+                Vec3 {
+                    z: mesh_z,
+                    ..current.point
+                },
+                current.point,
+                agent,
+                &mut collect,
+            )
+            .filter(|&z| crate::vmap::FloorCache::contact_matches_pose(z, current.point))
         });
         let mut frame = LocalVisionFrame::from_observations(
             current,
@@ -8906,8 +8986,33 @@ impl MovementController {
         // the deterministic advisory probe limit is reached.
         {
             use crate::detour::{VISION_COLUMNS, VisionCell, VisionOriginSupport};
-            let contact_reference = frame.origin_support == VisionOriginSupport::VerifiedContact;
-            let mut last_contact = [current.point; VISION_COLUMNS];
+            // MMAP continuity is checked separately in from_observations. Without
+            // matching physical support at the feet, do not claim a physical
+            // obstruction or opening from the raw mesh. Far probes remain independent.
+            let physical_origin = frame.physical_anchor_z;
+            if physical_origin.is_none() {
+                if frame.surface_anchor_z.is_some() {
+                    frame.origin_support = VisionOriginSupport::OffsetUnverified;
+                }
+                frame.cells.fill([VisionCell::Unknown; VISION_COLUMNS]);
+                frame.ground_heights.fill([None; VISION_COLUMNS]);
+                frame.surface_anchor_z = None;
+            }
+            // Keep mesh support cells for the range diagnostics, but never mix
+            // an unprobed mesh height into a near contact profile. Far samples
+            // remain independent mesh-only observations with no body clearance.
+            for heights in frame
+                .ground_heights
+                .iter_mut()
+                .take(crate::detour::VISION_NEAR_ROWS)
+            {
+                heights.fill(None);
+            }
+            frame.drop_ahead = false;
+            let mut last_contact = [Vec3 {
+                z: physical_origin.unwrap_or(current.point.z),
+                ..current.point
+            }; VISION_COLUMNS];
             let mut columns: Vec<_> = (0..VISION_COLUMNS).collect();
             columns.sort_by_key(|&col| {
                 // Exact front and both side axes get the first close probes.
@@ -8930,7 +9035,8 @@ impl MovementController {
                     if probes_used >= crate::detour::VISION_COLLISION_PROBE_LIMIT {
                         break 'rows;
                     }
-                    if frame.cells[row][column] != VisionCell::Clear
+                    let mesh_break = frame.cells[row][column] == VisionCell::UnsafeDrop;
+                    if (!mesh_break && frame.cells[row][column] != VisionCell::Clear)
                         || (row > 0
                             && !matches!(
                                 frame.static_clearance[row - 1][column],
@@ -8939,20 +9045,17 @@ impl MovementController {
                     {
                         continue;
                     }
-                    let Some(height) = frame.ground_heights[row][column] else {
+                    let index = crate::detour::vision_probe_index(row, column);
+                    let Some(height) = crate::detour::observed_ground_height(&surfaces[index])
+                    else {
                         continue;
                     };
-                    let p = points[crate::detour::vision_probe_index(row, column)];
+                    let p = points[index];
                     let mut to = Vec3::new(p[0], p[1], height);
-                    let mut from = if row == 0 {
-                        current.point
-                    } else {
-                        let p = points[crate::detour::vision_probe_index(row - 1, column)];
-                        let Some(height) = frame.ground_heights[row - 1][column] else {
-                            continue;
-                        };
-                        Vec3::new(p[0], p[1], height)
-                    };
+                    let from = last_contact[column];
+                    // The grade compares physical contacts. Sweep the first body
+                    // from the actual observed pose, not a virtual support plane.
+                    let body_from = if row == 0 { current.point } else { from };
                     let Some(agent) = navigation
                         .ground_agent(current.map, &[[from.x, from.y, from.z], [to.x, to.y, to.z]])
                     else {
@@ -8964,17 +9067,23 @@ impl MovementController {
                         break 'rows;
                     };
                     probes_used += 1;
-                    if contact_reference {
-                        from = last_contact[column];
-                        let (contact, used) = cache.with_asset_evidence(|cache| {
-                            cache.verified_support_height(&self.vmaps_dir, current.map, to, agent)
-                        });
-                        collect(used);
-                        let Some(contact) = contact else {
-                            continue;
-                        };
-                        to.z = contact;
-                    }
+                    let Some(contact) = self.survey_ground_contact(
+                        &mut cache,
+                        WorldPosition {
+                            point: body_from,
+                            ..current
+                        },
+                        to,
+                        to,
+                        agent,
+                        &mut collect,
+                    ) else {
+                        frame.cells[row][column] = VisionCell::Unknown;
+                        frame.ground_heights[row][column] = None;
+                        continue;
+                    };
+                    to.z = contact;
+                    frame.ground_heights[row][column] = Some(contact);
                     if !agent.supports_grade(from, to) {
                         frame.cells[row][column] = VisionCell::UnsafeDrop;
                         if to.z < from.z
@@ -8984,12 +9093,31 @@ impl MovementController {
                         }
                         continue;
                     }
+                    if mesh_break {
+                        // Matching physical grade does not bridge a broken mesh.
+                        frame.cells[row][column] = VisionCell::Unknown;
+                        frame.ground_heights[row][column] = None;
+                        continue;
+                    }
                     let (value, used) = cache.with_asset_evidence(|cache| {
-                        cache.clearance(&self.vmaps_dir, current.map, from, to, agent)
+                        cache.clearance(&self.vmaps_dir, current.map, body_from, to, agent)
                     });
                     collect(used);
                     frame.static_clearance[row][column] = value;
                     last_contact[column] = to;
+                }
+            }
+        }
+        // A mesh jump without verified physical endpoints is not a physical lip.
+        for (cells, heights) in frame
+            .cells
+            .iter_mut()
+            .zip(&frame.ground_heights)
+            .take(crate::detour::VISION_NEAR_ROWS)
+        {
+            for (cell, height) in cells.iter_mut().zip(heights) {
+                if *cell == crate::detour::VisionCell::UnsafeDrop && height.is_none() {
+                    *cell = crate::detour::VisionCell::Unknown;
                 }
             }
         }
@@ -9012,6 +9140,44 @@ impl MovementController {
         let source = source.filter(VisionAssetEvidence::current);
         frame.assets = source.clone();
         Some((frame, source))
+    }
+
+    /// Use the same resolver as routed execution, but refuse incomplete model
+    /// coverage, an ambiguous floor, or an uncorroborated route reference.
+    fn survey_ground_contact(
+        &self,
+        cache: &mut crate::vmap::FloorCache,
+        from: WorldPosition,
+        mesh: Vec3,
+        floor_probe: Vec3,
+        agent: crate::vmap::GroundAgent,
+        collect: &mut impl FnMut(
+            std::collections::BTreeMap<std::path::PathBuf, crate::terrain::AssetIdentity>,
+        ),
+    ) -> Option<f32> {
+        let (floor, used) = cache.with_asset_evidence(|cache| {
+            cache.verified_support_sample(&self.vmaps_dir, from.map, floor_probe, agent)
+        });
+        collect(used);
+        let floor = floor?;
+        let mut terrain_at = |point: Vec3| {
+            let (height, path, identity) = self
+                .terrain
+                .observed_ground_height(from.map, point.x, point.y)?;
+            collect([(path, identity)].into());
+            Some(height)
+        };
+        let terrain = terrain_at(mesh);
+        let (z, evidence) =
+            self.select_ground_contact(from, mesh, Some(agent), floor, terrain, || {
+                terrain_at(from.point)
+            });
+        let witnessed = match evidence {
+            GroundZEvidence::VmapSupport => floor == Some(z),
+            GroundZEvidence::TerrainRefinement => terrain == Some(z),
+            _ => false,
+        };
+        (witnessed && (mesh.z - z).abs() <= crate::vmap::FLOOR_MATCH_YARDS).then_some(z)
     }
 
     /// Accept an authored waypoint only when MMAP projects it onto a nearby
@@ -11457,7 +11623,38 @@ impl MovementController {
             target.index,
             &mut step,
         )?;
-        self.validate_local_geometry(navigation, current, step)?;
+        match self.validate_local_geometry(navigation, current, step) {
+            Err(NavigationError::FloorDiscontinuity) => {
+                let corner = lock_recover(&self.geometry)
+                    .as_ref()
+                    .and_then(|e| e.sample.as_ref()?.unsupported_corner);
+                let Some(corner) = corner else {
+                    return Err(NavigationError::FloorDiscontinuity);
+                };
+                if corner.distance(current.point) >= step.next.distance(current.point)
+                    || corner.distance(target.waypoint) >= current.point.distance(target.waypoint)
+                {
+                    return Err(NavigationError::FloorDiscontinuity);
+                }
+                step.next = corner;
+                self.apply_routed_ground_height(
+                    navigation,
+                    current,
+                    target.waypoint,
+                    target.index,
+                    &mut step,
+                )?;
+                if step.next.x != corner.x || step.next.y != corner.y || step.next == current.point
+                {
+                    return Err(NavigationError::FloorDiscontinuity);
+                }
+                self.validate_local_geometry(navigation, current, step)?;
+                if !self.strictly_clear_ground_step(current, step.next) {
+                    return Err(NavigationError::FloorDiscontinuity);
+                }
+            }
+            other => other?,
+        }
         Ok(Some(step))
     }
 
@@ -11485,8 +11682,16 @@ impl MovementController {
         };
         let probes = local_segment_points(current.point, step.next);
         let sample = probes.as_ref().and_then(|probes| {
-            let (sample, used) =
+            let (mut sample, used) =
                 navigation.local_geometry_sample_with_assets(current.map, probes)?;
+            sample.unsupported_corner = navigation.unsupported_corner(
+                current.map,
+                &[*probes.first()?, *probes.last()?],
+                &[
+                    *sample.exact_surfaces.first()?,
+                    *sample.exact_surfaces.last()?,
+                ],
+            );
             exact_assets.collect(used).then_some(sample)
         });
         let mut assessment = sample
@@ -11744,13 +11949,40 @@ impl MovementController {
                 (Some(_), None) => None,
             }
         };
+        self.select_ground_contact(
+            current,
+            probe,
+            agent,
+            floor,
+            self.terrain
+                .ground_height(current.map, probe.x, probe.y)
+                .ok(),
+            || {
+                self.terrain
+                    .ground_height(current.map, current.point.x, current.point.y)
+                    .ok()
+            },
+        )
+    }
+
+    /// Shared selection; executing a route can retain its checked mesh reference.
+    /// An advisory observer must instead require a witnessed physical contact.
+    fn select_ground_contact(
+        &self,
+        current: WorldPosition,
+        probe: Vec3,
+        agent: Option<crate::vmap::GroundAgent>,
+        floor: Option<f32>,
+        terrain: Option<f32>,
+        previous_terrain: impl FnOnce() -> Option<f32>,
+    ) -> (f32, GroundZEvidence) {
         if let Some(floor) = floor {
             // When VMAP, terrain, and MMAP all exist near the player, pick the
             // surface closest to the player's current elevation within
             // FLOOR_MATCH_YARDS so underground VMAP facets cannot drop a player
             // through solid ground. Caves/tunnels (terrain far above) and
             // bridges (floor closer than terrain) preserve the VMAP floor.
-            if let Ok(terrain) = self.terrain.ground_height(current.map, probe.x, probe.y)
+            if let Some(terrain) = terrain
                 && (terrain - current.point.z).abs() <= crate::vmap::FLOOR_MATCH_YARDS
                 && (terrain - probe.z).abs() <= crate::vmap::FLOOR_MATCH_YARDS
                 && (terrain - current.point.z).abs() < (floor - current.point.z).abs()
@@ -11767,17 +11999,14 @@ impl MovementController {
             }
             return (floor, GroundZEvidence::VmapSupport);
         }
-        let Ok(terrain) = self.terrain.ground_height(current.map, probe.x, probe.y) else {
+        let Some(terrain) = terrain else {
             return (probe.z, GroundZEvidence::RouteReference);
         };
         // Stay on continuous terrain across polygon boundaries. A single
         // elevated raster sample must not move the player to a different floor.
         let refined = if (terrain - probe.z).abs() <= crate::vmap::FLOOR_MATCH_YARDS
             && (terrain - current.point.z).abs() <= self.maximum_step
-            && self
-                .terrain
-                .ground_height(current.map, current.point.x, current.point.y)
-                .is_ok_and(|z| (z - current.point.z).abs() < 0.1)
+            && previous_terrain().is_some_and(|z| (z - current.point.z).abs() < 0.1)
         {
             terrain
         } else {
@@ -13990,6 +14219,66 @@ mod tests {
         );
         // Full normal scheduler acceptance remains the separate paced McBride
         // replay; this test does not infer an authoritative crossing/arrival.
+    }
+
+    #[test]
+    #[ignore = "requires generated entrance catalog and real Abbey assets"]
+    fn recorded_wall_approach_replays_catalogued_contact_without_straight_line_progress() {
+        let (c, tables) = abbey_pilot_assets();
+        let current = WorldPosition {
+            map: 0,
+            point: Vec3::new(-8917.705, -141.16446, 80.78252),
+            orientation: 0.679023,
+        };
+        let giver = WorldPosition {
+            map: 0,
+            point: Vec3::new(-8902.59, -162.606, 82.0223),
+            orientation: 2.04204,
+        };
+        let destination = Vec3::new(-8903.498, -160.82399, 82.0223);
+        let request = GroundStaticJoinRequest {
+            context: GroundPreviewContext {
+                stamp: ValidityStamp::default(),
+                character: 3200,
+            },
+            current,
+            destination,
+            maximum_step: 0.7,
+            acceptable_range: 0.6,
+            use_3d_arrival: true,
+        };
+        let hint =
+            c.entrance_hints_for_giver(current, destination, 0.6, (giver, 3.75), &tables, &|| {
+                false
+            })[0];
+        let plan = c
+            .plan_checked_entrance_prefix(
+                request,
+                hint,
+                Some((giver, 3.75)),
+                &tables,
+                &|| false,
+                |_, _| true,
+                |_| true,
+                |_| false,
+            )
+            .expect("actual strict crossing continuation from blocked outside wall");
+        assert!(plan.targets(destination) && plan.requires_replan_at_end());
+        let path = abbey_checked_finite_seam(&c, current, destination, plan)
+            .expect("physical execution with strict per-step clearance and exact contacts");
+        assert_eq!(path[0], current);
+        assert!(
+            path.iter()
+                .any(|p| checked_horizon_contact_matches(p.point, hint.entry_point()))
+        );
+        assert!(hint.crossed_by(&path));
+        let end = *path.last().unwrap();
+        assert_eq!(
+            c.local_environment(end, &tables).environment,
+            crate::environment::LocalEnvironment::Indoor
+        );
+        assert!(c.ground_surface_identity(end).is_some());
+        assert!(end.point.distance(destination) > request.acceptable_range);
     }
 
     #[test]
@@ -18542,6 +18831,147 @@ mod tests {
                     || openings[..surveyed_count].contains(&candidate.point)),
                 "retained ground-route controls cannot be proven disconnected"
             );
+        }
+    }
+
+    #[test]
+    fn survey_contact_signed_offsets_require_current_physical_evidence() {
+        use crate::{terrain::map_tile_path, vmap::GroundAgent};
+        let root = std::env::temp_dir().join(format!("wow-survey-contact-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("maps")).unwrap();
+        std::fs::create_dir_all(root.join("vmaps")).unwrap();
+        let map = map_tile_path(&root.join("maps"), 0, -10., -10.).unwrap();
+        let model_tile = root.join("vmaps/000_32_32.vmtile");
+        let mut tile = vec![0u8; 60];
+        tile[..4].copy_from_slice(b"MAPS");
+        tile[4..8].copy_from_slice(&9u32.to_le_bytes());
+        tile[20..24].copy_from_slice(&44u32.to_le_bytes());
+        tile[24..28].copy_from_slice(&16u32.to_le_bytes());
+        tile[44..48].copy_from_slice(b"MHGT");
+        tile[48..52].copy_from_slice(&1u32.to_le_bytes());
+        tile[52..56].copy_from_slice(&10f32.to_le_bytes());
+        tile[56..60].copy_from_slice(&10f32.to_le_bytes());
+        std::fs::write(&map, &tile).unwrap();
+        std::fs::write(&model_tile, b"VMAP_4.8\x00\x00\x00\x00").unwrap();
+        std::fs::write(root.join("vmaps/000.vmtree"), b"VMAP_4.8\x01NODE").unwrap();
+        let c = MovementController::new(TerrainSampler::new(root.join("maps")).unwrap());
+        let origin = WorldPosition {
+            map: 0,
+            point: Vec3::new(-10., -10., 10.),
+            orientation: 0.,
+        };
+        let agent = GroundAgent {
+            radius: 0.3,
+            height: 1.6,
+            slope_degrees: 45.,
+            climb: 0.6,
+        };
+        let mut proof = VisionAssetEvidence {
+            origin_surface: None,
+            assets: Default::default(),
+        };
+        let mut sample = |offset: f32| {
+            let mesh = Vec3::new(-9.75, -10., 10. + offset);
+            c.survey_ground_contact(
+                &mut lock_recover(&c.floors),
+                origin,
+                mesh,
+                mesh,
+                agent,
+                &mut |used| {
+                    assert!(proof.collect(used));
+                },
+            )
+        };
+        for signed_offset in [-0.752, 0.752] {
+            assert_eq!(sample(signed_offset), Some(10.));
+        }
+        assert_eq!(
+            sample(3.),
+            None,
+            "an unrelated mesh floor cannot supply a physical endpoint"
+        );
+        std::fs::remove_file(&model_tile).unwrap();
+        assert_eq!(
+            sample(0.75),
+            None,
+            "missing model coverage cannot prove level terrain"
+        );
+        assert!(proof.assets.contains_key(&map));
+        assert!(!proof.current());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires WOW_TEST_DATA, recorded Coldridge 420 and Marryk handoffs"]
+    fn recorded_near_survey_preserves_strict_departure_directions() {
+        use crate::detour::VisionCell;
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let c = lookahead_asset_controller(&root);
+        let step = lookahead_asset_controller(&root);
+        for (name, feet, facing, goal, first_checked) in [
+            (
+                "Coldridge 420",
+                Vec3::new(-6200.6084, 103.72452, 430.2115),
+                1.7228267,
+                Vec3::new(-5644.37, -499.163, 396.752),
+                0,
+            ),
+            (
+                "Marryk",
+                Vec3::new(-6084.565, 384.58487, 395.54224),
+                -0.005757672,
+                Vec3::new(-6058.379, 385.14322, 393.05124),
+                5,
+            ),
+        ] {
+            let origin = WorldPosition {
+                map: 0,
+                point: feet,
+                orientation: facing,
+            };
+            let (frame, token) = c.sample_independent_local_vision(origin, facing).unwrap();
+            assert!(token.unwrap().current());
+            assert_eq!(
+                frame.origin_support,
+                crate::detour::VisionOriginSupport::VerifiedContact
+            );
+            assert!(
+                !frame.planner_opening_candidates_toward(goal).is_empty(),
+                "{name}: no candidates"
+            );
+            for (col, ray) in frame
+                .directional_evidence()
+                .into_iter()
+                .enumerate()
+                .skip(first_checked)
+            {
+                assert_ne!(
+                    frame.cells[0][col],
+                    VisionCell::UnsafeDrop,
+                    "{name} ray {col}"
+                );
+                assert!(
+                    ray.checked_depth_yards >= 0.25,
+                    "{name} ray {col} had no checked departure: {ray:?}"
+                );
+                for r in [0.25, 0.5, 0.695] {
+                    let to = Vec3::new(
+                        feet.x + r * ray.heading.cos(),
+                        feet.y + r * ray.heading.sin(),
+                        feet.z,
+                    );
+                    let route = step.plan_route_cancellable(origin, to, &|| false).unwrap();
+                    step.install_route(route, feet);
+                    let next = step
+                        .next_step_with_3d_arrival(origin, to, 0., LocomotionMode::Ground, true)
+                        .unwrap()
+                        .unwrap()
+                        .next;
+                    assert!(step.strictly_clear_ground_step(origin, next));
+                    assert!((next.x - to.x).hypot(next.y - to.y) < 0.01);
+                }
+            }
         }
     }
 
