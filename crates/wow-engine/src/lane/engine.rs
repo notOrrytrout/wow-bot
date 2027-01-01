@@ -16461,6 +16461,10 @@ impl LaneEngine {
         ground_risk: &ground_effect_route::GroundRouteRisk,
         use_3d_arrival: bool,
     ) {
+        let previous_revision = movement
+            .rolling_horizon
+            .as_ref()
+            .map(|state| state.revision);
         let result = {
             let preparation = Box::pin(self.prepare_rolling_horizon(
                 movement,
@@ -16472,6 +16476,32 @@ impl LaneEngine {
             ));
             preparation.await
         };
+        // With no observed run speed, a later mid-leg sample cannot prove
+        // the installed suffix. Offer its exact rollover receipt to the same
+        // guarded, non-dispatching prefetch before ordinary travel resumes.
+        if result == RollingHorizonOutcome::Continue
+            && self
+                .state
+                .authoritative
+                .position
+                .run_speed_yards_per_second
+                .is_none()
+            && previous_revision.is_some()
+            && movement.rolling_horizon.as_ref().is_some_and(|state| {
+                Some(state.revision) != previous_revision
+                    && state.requires_successor
+                    && state.prepared.is_none()
+            })
+        {
+            self.prefetch_checked_successor(
+                movement,
+                player,
+                locomotion,
+                ground_risk,
+                use_3d_arrival,
+            )
+            .await;
+        }
         // The preparation future and large poll frame have returned before
         // the existing action validation/dispatch stack is entered.
         if result == RollingHorizonOutcome::StopAtExhaustedSeam {
@@ -17698,7 +17728,15 @@ impl LaneEngine {
                             })) {
                                 return false;
                             }
-                            let reverses = reverses_at_seam(next.segment.points());
+                            // A clean first handoff does not validate turns inside the
+                            // prepared successors. Keep looking before choosing this recovery.
+                            let reverses = reverses_at_seam(next.segment.points())
+                                || directed_projected.is_some_and(|history| {
+                                    !ground_candidate::CandidateEvidence::observe(
+                                        candidate_scope, RollingEvidenceSource::RollingRecovery,
+                                        Some(&next),false,history,&risk,
+                                    ).admits_ordinary_incumbent()
+                                });
                             if let Some(logger) = candidate_logger.as_ref() {
                                 logger.record(DiagnosticStream::Navigation, candidate_lane, "movement_recovery_departure", serde_json::json!({
                                     "movement_id": candidate_scope.movement, "future_seam": endpoint,
@@ -21487,6 +21525,15 @@ impl LaneEngine {
                             &trail,
                             &planning_ground_risk,
                         );
+                        if evidence.admits_directed_rejoin()
+                            && worker_controller.candidate_continuation_assets_current(
+                                scope.request,
+                                &admitted.proof,
+                                wow_navigation::GroundObservedContinuation::PositiveTail,
+                            )
+                        {
+                            return Some((scope, admitted.proof.clone()));
+                        }
                         if !evidence.has_unverified_vision_tail()
                             || !admitted.proof.captured_assets_current()
                         {

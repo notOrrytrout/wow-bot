@@ -4162,8 +4162,31 @@ impl MovementController {
         Some((short, next_probe, assets))
     }
 
-    /// Prove a shorter departure when the ordinary clip leaves a separating
-    /// residual or a forward gap too small to command but outside 3D contact.
+    /// A same-budget preview may stop just outside the onward polygon. Inspect
+    /// the whole chord the cursor would select, solely for a negative witness.
+    /// A mesh vertex identifies the bend in XY, never the physical floor Z.
+    fn skipped_corner_assets(
+        &self,
+        clipped: WorldPosition,
+        contact: Vec3,
+        onward: Vec3,
+    ) -> Option<VisionAssetEvidence> {
+        let from = clipped.point;
+        if !checked_horizon_contact_matches(from, contact) || from == contact {
+            return None;
+        }
+        let nav = self.navigation.as_ref()?;
+        let chord = [[from.x, from.y, from.z], [onward.x, onward.y, onward.z]];
+        let (sample, used) = nav.local_geometry_sample_with_assets(clipped.map, &chord)?;
+        let corner = nav.unsupported_corner(clipped.map, &chord, &sample.exact_surfaces)?;
+        if corner.x != contact.x || corner.y != contact.y || !sample.assets_current() {
+            return None;
+        }
+        VisionAssetEvidence::from_exact_assets(used)
+    }
+
+    /// Prove a shorter departure when the ordinary clip would skip an
+    /// unsupported corner, leave a separating residual or strand a contact.
     pub fn checked_contact_split(
         &self,
         request: GroundStaticJoinRequest,
@@ -4232,7 +4255,15 @@ impl MovementController {
         }
         // The clipped pose is hypothetical. Never credit it as a receipt or
         // issue a vertical correction. Prove a different pair of steps below.
-        if !route.stranded_contact(clipped_pose, request.destination, contact) {
+        if let Some(witness) =
+            local.and_then(|onward| self.skipped_corner_assets(clipped_pose, contact, onward))
+        {
+            if !RouteCursor::contact_ahead(route.points[route.index - 1], first.next, contact)
+                || !base.include_current_survey(&witness)
+            {
+                return None;
+            }
+        } else if !route.stranded_contact(clipped_pose, request.destination, contact) {
             if local.is_none()
                 && original_probe
                     .checked_horizon_endpoint_residual(clipped_pose, request.destination)
@@ -9897,10 +9928,9 @@ impl MovementController {
         {
             return (Vec::new(), false);
         }
-        let covered = |frame: &LocalVisionFrame, origin, facing| {
+        let covered = |frame: &LocalVisionFrame, origin, facing, openings: Vec<Vec3>| {
             let now = Instant::now();
-            let mut points = frame
-                .verified_opening_candidates()
+            let mut points = openings
                 .into_iter()
                 .filter(|via| {
                     frame
@@ -9916,10 +9946,11 @@ impl MovementController {
                     .abs()
             };
             points.sort_by(|a, b| lateral(b).total_cmp(&lateral(a)));
+            points.truncate(4);
             points
         };
         if let Some((frame, facing)) = frame {
-            let points = covered(frame, player, *facing);
+            let points = covered(frame, player, *facing, frame.verified_opening_candidates());
             if !points.is_empty() {
                 return (points, false);
             }
@@ -9928,10 +9959,42 @@ impl MovementController {
             return (Vec::new(), false);
         }
         let facing = (key.to.y - seam.point.y).atan2(key.to.x - seam.point.x);
+        // A full breadth-first sweep can spend every body probe at the first
+        // two yards. For this fresh separation survey retain the central ray
+        // and contiguous bands around the ordinary opening rays on both sides.
+        // Cover the normal six-yard opening depth within the same probe cap.
+        use crate::detour::{
+            VISION_COLLISION_PROBE_LIMIT, VISION_COLUMNS, VISION_NEAR_RADII, vision_probe_index,
+        };
+        let depth = VISION_NEAR_RADII.partition_point(|&r| r <= 6.);
+        let per_side = (VISION_COLLISION_PROBE_LIMIT / depth - 1) / 2;
+        let center = VISION_COLUMNS / 2;
+        let mut selected = vec![false; local_vision_points(seam, facing).map_or(0, |p| p.len())];
+        if selected.is_empty() {
+            return (Vec::new(), false);
+        }
+        selected[0] = true;
+        for row in 0..depth {
+            for column in 0..VISION_COLUMNS {
+                let offset = column.abs_diff(center);
+                if offset == 0 || (2..2 + per_side).contains(&offset) {
+                    selected[vision_probe_index(row, column)] = true;
+                }
+            }
+        }
         let points = self
-            .sample_independent_local_vision(seam, facing)
+            .sample_local_vision_subset(seam, facing, None, Some(&selected), &stop)
             .filter(|(_, assets)| !stop() && assets.as_ref().is_some_and(|a| a.current()))
-            .map(|(frame, _)| covered(&frame, seam, facing))
+            .map(|(frame, _)| {
+                // Rank by clearance from the rejected chord before limiting
+                // the list. Every endpoint needs an adjacent verified ray.
+                let openings = frame
+                    .connected_corridors()
+                    .into_iter()
+                    .filter_map(|hint| hint.samples.last().copied())
+                    .collect();
+                covered(&frame, seam, facing, openings)
+            })
             .unwrap_or_default();
         (points, true)
     }
@@ -20488,6 +20551,197 @@ mod tests {
             );
             assert_eq!(c.installed_route_revision(), Some(revision));
         }
+    }
+
+    #[test]
+    #[ignore = "requires WOW_TEST_DATA extracted terrain, MMAP and VMAP"]
+    fn recorded_clipped_corner_requires_exact_supported_departure() {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let c = lookahead_asset_controller(&root);
+        // Coldridge 2160, observed strip and the budgets for moves 330 and 331.
+        let start = WorldPosition {
+            map: 0,
+            point: Vec3::new(-6_090.374_5, 46.726_814, 413.431_64),
+            orientation: 0.750_450_73,
+        };
+        let contact = Vec3::new(-6_089.866_7, 47.199_997, 413.358_58);
+        let onward = Vec3::new(-6_089.173_3, 47.199_997, 413.441_68);
+        let goal = Vec3::new(-5_590.81, -523.344, 399.735);
+        let scope = GroundStaticJoinRequest {
+            context: GroundPreviewContext {
+                stamp: ValidityStamp::default(),
+                character: 1,
+            },
+            current: start,
+            destination: goal,
+            maximum_step: 0.7,
+            acceptable_range: 3.75,
+            use_3d_arrival: true,
+        };
+        let points = vec![start.point, contact, onward];
+        let xyz: Vec<_> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
+        let surfaces = c.navigation.as_ref().unwrap().route_surfaces(0, &xyz);
+        let mut hint = planned_route(0, goal, points, surfaces).unwrap();
+        hint.replan_at_end = true;
+        hint.connector_prefix_len = xyz.len();
+        let first = c
+            .checked_ground_horizon(&hint, scope, &|| false, |_, _| true)
+            .unwrap();
+        assert_eq!(first.segment.points(), &[start.point, contact, onward]);
+        let install = |c: &MovementController| {
+            c.install_checked_horizon_route_with_proof(
+                first.segment.clone(),
+                start.point,
+                first.checked_install_proof(),
+            )
+        };
+        let step = |c: &MovementController, pose| {
+            c.next_step_with_3d_arrival(pose, goal, 3.75, LocomotionMode::Ground, true)
+        };
+        let budget = 0.693_467_56;
+        let following = 0.707_617_46;
+        let req = GroundStaticJoinRequest {
+            maximum_step: budget,
+            ..scope
+        };
+        let c = c.with_maximum_step(budget);
+        install(&c);
+        let original = step(&c, start).unwrap().unwrap();
+        let clipped = WorldPosition {
+            point: original.next,
+            ..start
+        };
+        assert_eq!(clipped.point, Vec3::new(-6_089.871, 47.196_014, 413.359_56));
+        assert_ne!(clipped.point, contact);
+        assert!(checked_horizon_contact_matches(clipped.point, contact));
+        assert!(c.strictly_clear_ground_step(start, original.next));
+        // The clipped-to-onward chord cuts across unsupported ground.
+        let skipped = c.isolated_probe(budget);
+        install(&skipped);
+        assert_eq!(step(&skipped, start).unwrap().unwrap().next, original.next);
+        // The same cap ends before the onward polygon. That shorter preview
+        // does not establish whether the complete bend can be skipped.
+        let predicted = c.isolated_probe(budget);
+        install(&predicted);
+        assert_eq!(
+            step(&predicted, start).unwrap().unwrap().next,
+            original.next
+        );
+        if let Ok(Some(preview)) = step(&predicted, clipped) {
+            assert_ne!(preview.next, onward);
+        }
+        let skipped = skipped.with_maximum_step(following);
+        assert!(matches!(
+            step(&skipped, clipped),
+            Err(NavigationError::FloorDiscontinuity)
+        ));
+        let corner = lock_recover(&skipped.geometry)
+            .as_ref()
+            .unwrap()
+            .sample
+            .as_ref()
+            .unwrap()
+            .unsupported_corner
+            .unwrap();
+        assert_eq!((corner.x, corner.y), (contact.x, contact.y));
+        assert_ne!(corner.z, contact.z);
+        assert!(c.skipped_corner_assets(clipped, contact, onward).is_some());
+        assert!(
+            c.skipped_corner_assets(
+                clipped,
+                Vec3 {
+                    y: contact.y - 0.001,
+                    ..contact
+                },
+                onward
+            )
+            .is_none()
+        );
+        assert!(
+            c.skipped_corner_assets(clipped, contact, start.point)
+                .is_none()
+        );
+        assert!(
+            c.skipped_corner_assets(
+                WorldPosition {
+                    point: contact,
+                    ..clipped
+                },
+                contact,
+                onward
+            )
+            .is_none()
+        );
+        assert!(
+            c.checked_contact_split(req, original, 0, None, |_| false)
+                .is_none()
+        );
+        assert!(
+            c.checked_contact_split(req, original, 1, None, |_| true)
+                .is_none()
+        );
+        assert!(
+            c.checked_contact_split(
+                GroundStaticJoinRequest {
+                    maximum_step: 0.1,
+                    ..req
+                },
+                original,
+                0,
+                None,
+                |_| true
+            )
+            .is_none()
+        );
+        let split = c
+            .checked_contact_split(req, original, 0, None, |_| true)
+            .expect("prove a short first leg before skipping the corner");
+        assert_eq!(split.contact, contact);
+        assert_eq!(split.onward, onward);
+        assert!(start.point.distance(split.short.next) < budget);
+        assert!(c.strictly_clear_ground_step(start, split.short.next));
+        let receipt = WorldPosition {
+            point: split.short.next,
+            ..start
+        };
+        let next = GroundStaticJoinRequest {
+            current: receipt,
+            maximum_step: following,
+            ..req
+        };
+        let c = c.with_maximum_step(following);
+        let exact = step(&c, receipt).unwrap().unwrap();
+        assert_eq!(exact.next, contact);
+        assert!(!c.checked_contact_after_receipt(
+            GroundStaticJoinRequest {
+                current: clipped,
+                ..next
+            },
+            &split,
+            exact,
+            None,
+            |_| true
+        ));
+        assert!(!c.checked_contact_after_receipt(
+            GroundStaticJoinRequest {
+                maximum_step: 0.1,
+                ..next
+            },
+            &split,
+            exact,
+            None,
+            |_| true
+        ));
+        assert!(!c.checked_contact_after_receipt(next, &split, exact, None, |_| false));
+        assert!(c.checked_contact_after_receipt(next, &split, exact, None, |_| true));
+        let at = WorldPosition {
+            point: exact.next,
+            ..receipt
+        };
+        assert_eq!(step(&c, at).unwrap().unwrap().next, onward);
+        assert!(c.strictly_clear_ground_step(at, onward));
+        install(&c);
+        assert!(!c.checked_contact_scope_current(&split, next));
     }
 
     #[test]

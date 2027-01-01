@@ -298,7 +298,7 @@ impl CandidateEvidence {
 fn checked_strip_reverses(trail: &Trail, points: &[super::Vec3]) -> bool {
     let mut projected = trail.clone();
     for edge in points.windows(2) {
-        if projected.reverses_recent_departure(edge) {
+        if projected.reverses_handoff(edge) {
             return true;
         }
         projected.observe(edge[1]);
@@ -517,6 +517,96 @@ pub(super) fn verified_onward(
     found.filter(|_| !stop())
 }
 
+/// Compare the actual checked distance to the same directed surface entry.
+/// Long routes can exceed the goal-opening graph window. A shared polygon
+/// alone is ambiguous, so require identical ordered edges to the same goal,
+/// the same checked surface sequence and an unambiguous terminal occurrence.
+/// Corridor lengths only break ties between independently admissible chains.
+fn shorter_shared_approach(
+    request: GroundStaticJoinRequest,
+    old: &CheckedGroundHorizon,
+    new: &CheckedGroundHorizon,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<bool> {
+    let a = old.segment.directed_corridor()?;
+    let b = new.segment.directed_corridor()?;
+    let same_route = a.len() == b.len()
+        && a.first()?.requested_origin == request.current.point
+        && b.first()?.requested_origin == request.current.point
+        && a.last()?.requested_goal == request.destination
+        && b.last()?.requested_goal == request.destination
+        && a.iter().zip(b).all(|(x, y)| {
+            !stop()
+                && x.source == y.source
+                && x.map == y.map
+                && x.start == y.start
+                && x.goal == y.goal
+                && x.assets_current()
+                && y.assets_current()
+                && x.edges.len() == y.edges.len()
+                && x.edges.iter().zip(&y.edges).all(|(p, q)| {
+                    p.from == q.from
+                        && p.to == q.to
+                        && p.boundary == q.boundary
+                        && p.estimated_weighted_cost == q.estimated_weighted_cost
+                })
+        });
+    if !same_route {
+        return None;
+    }
+    let entries = |mut h: &CheckedGroundHorizon| {
+        let original = h.segment.directed_corridor()?;
+        let mut arc = 0.;
+        let mut seen = Vec::new();
+        let mut start = request.current.point;
+        loop {
+            let points = h.segment.points();
+            let contacts = h.segment.checked_segment_surfaces()?;
+            if stop()
+                || points.first() != Some(&start)
+                || points.len() != contacts.len()
+                || !std::ptr::eq(original, h.segment.directed_corridor()?)
+            {
+                return None;
+            }
+            for (edge, surface) in points.windows(2).zip(contacts.iter().skip(1)) {
+                arc += edge[0].distance(edge[1]);
+                let id = surface.as_ref()?.identity;
+                if seen.last().is_none_or(|(prior, _)| *prior != id) {
+                    seen.push((id, arc));
+                }
+            }
+            start = h.endpoint.point;
+            let Some(next) = h.prepared.as_deref() else {
+                break;
+            };
+            h = next;
+        }
+        Some(seen)
+    };
+    let before = entries(old)?;
+    let after = entries(new)?;
+    let (end, distance) = *before.last()?;
+    if before.len() < 2
+        || !before.iter().map(|x| x.0).eq(after.iter().map(|x| x.0))
+        || a.iter()
+            .flat_map(|leg| &leg.edges)
+            .filter(|edge| edge.to.identity == end)
+            .count()
+            != 1
+    {
+        return None;
+    }
+    let path = |legs: &[wow_navigation::detour::DirectedCorridor]| {
+        legs.iter().fold((0., 0.), |(l, w), leg| {
+            (l + leg.geometric_length, w + leg.geometric_weighted_cost)
+        })
+    };
+    let (old_length, old_cost) = path(a);
+    let (length, cost) = path(b);
+    Some(after.last()?.1 < distance && length < old_length && cost < old_cost)
+}
+
 /// Compare confirmed onward chains using the existing directed portal cost
 /// at their checked endpoint. The graph is used only to rank strict proofs;
 /// an unresolved or equal comparison keeps the previous checked candidate.
@@ -594,6 +684,9 @@ pub(super) fn better_onward(
         || before == GroundObservedContinuation::Arrived
     {
         return !stop() && outcome == GroundObservedContinuation::Arrived && before != outcome;
+    }
+    if shorter_shared_approach(request, old, new, stop) == Some(true) {
+        return !stop() && checked_chain_assets_current(old) && checked_chain_assets_current(new);
     }
     let ranked = controller.rank_goal_openings(
         request.current,
@@ -1421,6 +1514,20 @@ fn body_avoidance_proof_round<T>(
     (!stopped()).then_some(positive)
 }
 
+/// Proof order only. Give one sibling of a freshly evidenced crossing
+/// a chance before spending the remaining budget on unrelated crossings.
+fn schedule_first_positive_sibling(
+    order: &mut std::collections::VecDeque<usize>,
+    group: usize,
+    first_positive: bool,
+    has_sibling: bool,
+    stopped: bool,
+) {
+    if first_positive && has_sibling && !stopped && !order.is_empty() {
+        order.push_front(group);
+    }
+}
+
 /// Bounded local body detour using the current original finite portal.
 /// Crossing proposals and post-cross continuation are separate phases;
 /// neither a projected contact nor a raw graph grants actor authority.
@@ -1658,8 +1765,8 @@ fn prove_localized_body_avoidance(
         }
     }
 
-    // Every distinct physical crossing receives a first independent proof
-    // opportunity in the original order. Subsequent rounds may schedule a
+    // Start with independent crossings in original order. One freshly
+    // evidenced crossing may promote its next sibling. Later rounds schedule a
     // group with an already checked current first onward strip sooner. That
     // evidence is only a hint for which optional proof to try next: it is not
     // a negative memo, a successful continuation, or movement permission.
@@ -1683,7 +1790,8 @@ fn prove_localized_body_avoidance(
         if order.is_empty() {
             break;
         }
-        for group in order {
+        let mut order = std::collections::VecDeque::from(order);
+        while let Some(group) = order.pop_front() {
             let Some(node) = groups[group].next() else {
                 continue;
             };
@@ -1770,6 +1878,13 @@ fn prove_localized_body_avoidance(
             );
             if current_first_positive && strip.assets().current() && first.captured_assets_current()
             {
+                schedule_first_positive_sibling(
+                    &mut order,
+                    group,
+                    first_positive[group].is_none(),
+                    !groups[group].as_slice().is_empty(),
+                    stopped(),
+                );
                 first_positive[group] = Some((strip.assets().clone(), first));
             }
             let Some(onward) = onward else {
@@ -1865,6 +1980,24 @@ mod tests {
                 (p(6.), true)
             ]
         );
+    }
+
+    #[test]
+    fn fresh_checked_crossing_can_prove_one_sibling_before_unrelated_work() {
+        use std::collections::VecDeque;
+        let mut order = VecDeque::from([2, 3]);
+        schedule_first_positive_sibling(&mut order, 1, false, true, false);
+        schedule_first_positive_sibling(&mut order, 1, true, false, false);
+        schedule_first_positive_sibling(&mut order, 1, true, true, true);
+        assert_eq!(order, [2, 3]);
+        schedule_first_positive_sibling(&mut order, 1, true, true, false);
+        assert_eq!(order.pop_front(), Some(1));
+        // A second positive is not a new crossing and cannot starve others.
+        schedule_first_positive_sibling(&mut order, 1, false, true, false);
+        assert_eq!(order, [2, 3]);
+        order.clear();
+        schedule_first_positive_sibling(&mut order, 1, true, true, false);
+        assert!(order.is_empty());
     }
 
     #[test]
@@ -2010,6 +2143,124 @@ mod tests {
         assert!(!progress_connector_without_negative(
             GroundObservedContinuation::Unknown(GroundContinuationUnknown::ScopeMismatch)
         ));
+    }
+
+    #[test]
+    #[ignore = "requires WOW_TEST_DATA maps, MMAP and VMAP"]
+    fn recorded_recovery_rejects_turn_inside_prepared_successor() {
+        let controller = recorded_asset_controller();
+        let mut scope = scope();
+        let origin = WorldPosition {
+            map: 0,
+            point: Vec3::new(-5641.0176, -418.57056, 376.58548),
+            orientation: -1.3428693,
+        };
+        let request = GroundStaticJoinRequest {
+            current: origin,
+            destination: Vec3::new(-5590.81, -523.344, 399.735),
+            maximum_step: 0.7,
+            acceptable_range: 3.75,
+            use_3d_arrival: true,
+            ..scope.request
+        };
+        scope.request = request;
+        let mut history = Trail::default();
+        history.observe(Vec3::new(-5641.367, -418.56494, 376.21667));
+        history.observe(origin.point);
+        let risk = GroundRouteRisk::default();
+        let mut seen = false;
+        let found = controller.local_ground_alternate(request, &|| false, |plan| {
+            let Some(mut proof) =
+                controller.checked_ground_horizon(plan, request, &|| false, |a, b| {
+                    risk.allows_step(a, b)
+                })
+            else {
+                return false;
+            };
+            if !controller.prepare_ground_continuation(&mut proof, request, &|| false, |a, b| {
+                risk.allows_step(a, b)
+            }) {
+                return false;
+            }
+            let evidence = CandidateEvidence::observe(
+                scope,
+                CandidateSource::RollingRecovery,
+                Some(&proof),
+                false,
+                &history,
+                &risk,
+            );
+            let accepted = evidence.admits_ordinary_incumbent();
+            if let Some(second) = proof.prepared.as_ref()
+                && second.segment.points().windows(3).any(|p| {
+                    p[1].distance(Vec3::new(-5644.7563, -429.06827, 377.28537)) < 0.01
+                        && wow_navigation::route_reverses_heading(
+                            &p[1..],
+                            (p[1].x - p[0].x, p[1].y - p[0].y),
+                        )
+                })
+            {
+                assert!(!history.reverses_handoff(proof.segment.points()));
+                assert!(evidence.reverses_checked_strip && !accepted);
+                seen = true;
+            }
+            accepted
+        });
+        assert!(seen && found.is_some());
+    }
+
+    #[test]
+    #[ignore = "requires deployed WOW_TEST_DATA maps, MMAP and VMAP"]
+    fn recorded_separation_resurvey_retains_checked_lateral_exit() {
+        let controller = recorded_asset_controller();
+        let seam = WorldPosition {
+            map: 0,
+            point: Vec3::new(-6_095.512_7, 49.473_278, 413.712_55),
+            orientation: -1.004_134_5,
+        };
+        let key = GroundKnownNegativeKey {
+            kind: GroundKnownNegativeKind::SeparationOnly,
+            from: WorldPosition {
+                point: Vec3::new(-6_088.816_4, 48.259_16, 412.893_83),
+                ..seam
+            },
+            to: Vec3::new(-6_088.229, 48.152_687, 412.607_42),
+        };
+        let (openings, fresh) = controller.separation_openings(key, seam, seam, None, &|| false);
+        eprintln!("OPENINGS {openings:?}");
+        assert!(fresh && openings.len() <= 4);
+        assert!(
+            openings
+                .iter()
+                .any(|p| (p.x + 6_093.488).hypot(p.y - 43.825_283) < 0.01)
+        );
+        assert!(
+            controller
+                .separation_openings(key, seam, seam, None, &|| true)
+                .0
+                .is_empty()
+        );
+        assert!(
+            controller
+                .separation_openings(key, seam, WorldPosition { map: 1, ..seam }, None, &|| false)
+                .0
+                .is_empty()
+        );
+        assert!(
+            controller
+                .separation_openings(
+                    GroundKnownNegativeKey {
+                        kind: GroundKnownNegativeKind::StaticBlocked,
+                        ..key
+                    },
+                    seam,
+                    seam,
+                    None,
+                    &|| false
+                )
+                .0
+                .is_empty()
+        );
     }
 
     fn recorded_asset_controller() -> wow_navigation::MovementController {
@@ -2222,6 +2473,100 @@ mod tests {
             &|| true
         ));
         assert!(cancelled.prepared.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires deployed WOW_TEST_DATA maps, MMAP and VMAP"]
+    fn recorded_prepared_vision_still_compares_a_current_static_obstruction() {
+        let c = recorded_asset_controller();
+        let start = WorldPosition {
+            map: 0,
+            point: Vec3::new(-6_160.491_7, 118.373_9, 421.662_6),
+            orientation: -1.004,
+        };
+        let request = GroundStaticJoinRequest {
+            current: start,
+            destination: Vec3::new(-5_590.81, -523.344, 399.735),
+            acceptable_range: 3.75,
+            ..scope().request
+        };
+        let scope = CandidateScope { request, ..scope() };
+        let mut trail = Trail::default();
+        trail.observe(Vec3::new(-6_160.585, 118.520_48, 421.681_46));
+        trail.observe(start.point);
+        let risk = GroundRouteRisk::default();
+        let stop = || false;
+        let checked = |p: &wow_navigation::PlannedRoute| {
+            c.checked_ground_horizon(p, request, &stop, |a, b| risk.allows_step(a, b))
+        };
+        let ordinary = c
+            .plan_route_cancellable(start, request.destination, &stop)
+            .unwrap();
+        let blocked = c
+            .preview_ground_bypass_candidate(&ordinary, request, false, &stop)
+            .1
+            .unwrap();
+        // Competing ordinary opening at the same physical pose after 116 dispatched moves.
+        let vision = c
+            .plan_ground_route_via(
+                start,
+                Vec3::new(-6_148.503, 118.890_495, 422.589_17),
+                request.destination,
+                &stop,
+            )
+            .unwrap();
+        let bypass = c
+            .plan_local_bypass_admitted(
+                &blocked,
+                &stop,
+                |a, b| risk.allows_step(a, b),
+                |p| risk.allows_route(start, p.points()),
+                |p| checked(p).is_some(),
+            )
+            .unwrap()
+            .unwrap()
+            .plan;
+        let vision = checked(&vision).unwrap();
+        let bypass = checked(&bypass).unwrap();
+        let mut vision = vision;
+        assert!(
+            c.prepare_ground_continuation(&mut vision, request, &stop, |a, b| risk
+                .allows_step(a, b))
+        );
+        let e = CandidateEvidence::observe(
+            scope,
+            CandidateSource::VisionVia,
+            Some(&vision),
+            false,
+            &trail,
+            &risk,
+        );
+        assert!(e.admits_directed_rejoin());
+        assert!(!e.has_unverified_vision_tail());
+        assert!(!better_onward(&c, request, &vision, &bypass, &stop));
+        let bypass = verified_onward(&c, scope, &bypass, &trail, &risk, true, &stop).unwrap();
+        assert!(better_onward(&c, request, &vision, &bypass, &stop));
+        assert!(!better_onward(&c, request, &bypass, &vision, &stop));
+        assert!(!better_onward(&c, request, &vision, &vision, &stop));
+        assert!(!better_onward(&c, request, &vision, &bypass, &|| true));
+        let wrong = GroundStaticJoinRequest {
+            current: WorldPosition { map: 1, ..start },
+            ..request
+        };
+        assert!(!better_onward(&c, wrong, &vision, &bypass, &stop));
+        c.install_checked_horizon_route(bypass.segment.clone(), start.point);
+        let step = c
+            .next_step_with_3d_arrival(
+                start,
+                request.destination,
+                request.acceptable_range,
+                wow_navigation::LocomotionMode::Ground,
+                request.use_3d_arrival,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(c.strictly_clear_ground_step(start, step.next));
+        assert!(trail.allows_replacement_step(start.point, step.next));
     }
 
     #[test]

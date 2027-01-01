@@ -692,7 +692,7 @@ impl LocalVisionFrame {
         })
     }
 
-    fn connected_corridors(&self) -> Vec<VisionCorridorHint> {
+    pub(crate) fn connected_corridors(&self) -> Vec<VisionCorridorHint> {
         let Some(points) = local_vision_points(self.origin, self.facing) else {
             return Vec::new();
         };

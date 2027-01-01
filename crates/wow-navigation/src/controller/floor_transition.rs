@@ -119,6 +119,15 @@ enum TransitionPreflight {
     Unknown,
 }
 
+/// Optional planning may leave contact unknown on contention. An actual
+/// crossing has only one dispatch/receipt pair. Re-read its own assets if
+/// a planner holds the shared cache, without waiting or assuming support.
+#[derive(Clone, Copy)]
+enum TransitionQuery<'a> {
+    Planning(&'a (dyn Fn() -> bool + Sync)),
+    Execution(&'a Mutex<crate::vmap::FloorCache>),
+}
+
 impl MovementController {
     fn transition_contact(
         &self,
@@ -128,7 +137,14 @@ impl MovementController {
         expected: SurfaceIdentity,
         stopped: &(dyn Fn() -> bool + Sync),
     ) -> Option<ContactEvidence> {
-        self.transition_contact_with_surface(map, point, orientation, expected, None, stopped)
+        self.transition_contact_with_surface(
+            map,
+            point,
+            orientation,
+            expected,
+            None,
+            TransitionQuery::Planning(stopped),
+        )
     }
 
     fn transition_contact_with_surface(
@@ -138,8 +154,12 @@ impl MovementController {
         orientation: f32,
         expected: SurfaceIdentity,
         route_surface: Option<RouteSurface>,
-        stopped: &(dyn Fn() -> bool + Sync),
+        query: TransitionQuery<'_>,
     ) -> Option<ContactEvidence> {
+        let stopped: &(dyn Fn() -> bool + Sync) = match query {
+            TransitionQuery::Planning(stopped) => stopped,
+            TransitionQuery::Execution(_) => &|| false,
+        };
         if stopped() {
             return None;
         }
@@ -150,7 +170,14 @@ impl MovementController {
             assets: Default::default(),
         };
         let (sampled, used) = {
-            let mut floors = self.floors.try_lock().ok()?;
+            let mut floors = match self.floors.try_lock() {
+                Ok(floors) => floors,
+                Err(std::sync::TryLockError::WouldBlock) => match query {
+                    TransitionQuery::Planning(_) => return None,
+                    TransitionQuery::Execution(private) => private.try_lock().ok()?,
+                },
+                Err(std::sync::TryLockError::Poisoned(_)) => return None,
+            };
             floors.with_asset_evidence(|floors| {
                 let z = floors.verified_support_height(&self.vmaps_dir, map, point, agent)?;
                 if (z - point.z).abs() > crate::vmap::FLOOR_MATCH_YARDS {
@@ -219,6 +246,15 @@ impl MovementController {
         hint: &FloorTransitionHint,
         actual: WorldPosition,
     ) -> bool {
+        self.transition_contact_matches(hint, actual, TransitionQuery::Execution(&Mutex::default()))
+    }
+
+    fn transition_contact_matches(
+        &self,
+        hint: &FloorTransitionHint,
+        actual: WorldPosition,
+        query: TransitionQuery<'_>,
+    ) -> bool {
         if actual.map != hint.contact.map
             || actual.point.distance(hint.contact.point) > FLOOR_TRANSITION_CONTACT_RANGE
         {
@@ -230,7 +266,7 @@ impl MovementController {
             actual.orientation,
             hint.upper,
             Some(hint.surfaces[0]),
-            &|| false,
+            query,
         )
         .is_some_and(|(pose, area, placement, _, agent)| {
             pose.point.distance(actual.point) <= crate::vmap::FLOOR_MATCH_YARDS
@@ -279,6 +315,21 @@ impl MovementController {
         from: WorldPosition,
         to: WorldPosition,
     ) -> bool {
+        self.transition_crossing_matches(
+            hint,
+            from,
+            to,
+            TransitionQuery::Execution(&Mutex::default()),
+        )
+    }
+
+    fn transition_crossing_matches(
+        &self,
+        hint: &FloorTransitionHint,
+        from: WorldPosition,
+        to: WorldPosition,
+        query: TransitionQuery<'_>,
+    ) -> bool {
         if from.map != to.map
             || from.map != hint.contact.map
             || !directed_floor_portal_crossing(from, to, hint.boundary, hint.sides)
@@ -286,16 +337,24 @@ impl MovementController {
         {
             return false;
         }
-        let Some((_, a, placement, _, agent)) =
-            self.transition_contact(from.map, from.point, from.orientation, hint.upper, &|| {
-                false
-            })
-        else {
+        let Some((_, a, placement, _, agent)) = self.transition_contact_with_surface(
+            from.map,
+            from.point,
+            from.orientation,
+            hint.upper,
+            None,
+            query,
+        ) else {
             return false;
         };
-        let Some((_, b, lower_placement, _, lower_agent)) =
-            self.transition_contact(to.map, to.point, to.orientation, hint.lower, &|| false)
-        else {
+        let Some((_, b, lower_placement, _, lower_agent)) = self.transition_contact_with_surface(
+            to.map,
+            to.point,
+            to.orientation,
+            hint.lower,
+            None,
+            query,
+        ) else {
             return false;
         };
         a == hint.upper_area
@@ -730,7 +789,7 @@ impl MovementController {
                                     from.orientation,
                                     candidate.upper,
                                     Some(a),
-                                    stopped,
+                                    TransitionQuery::Planning(stopped),
                                 )
                             else {
                                 return false;
@@ -742,7 +801,7 @@ impl MovementController {
                                     to.orientation,
                                     candidate.lower,
                                     Some(b),
-                                    stopped,
+                                    TransitionQuery::Planning(stopped),
                                 )
                             else {
                                 return false;
@@ -898,7 +957,11 @@ impl MovementController {
                     if !allow_projected_path(&approach_path) {
                         break;
                     }
-                    if self.reached_floor_transition_contact(&hint, approach_leg.endpoint) {
+                    if self.transition_contact_matches(
+                        &hint,
+                        approach_leg.endpoint,
+                        TransitionQuery::Planning(stopped),
+                    ) {
                         reached = Some(approach_leg.endpoint);
                         break;
                     }
@@ -940,7 +1003,7 @@ impl MovementController {
                         reached.orientation,
                         hint.upper,
                         Some(hint.surfaces[0]),
-                        stopped,
+                        TransitionQuery::Planning(stopped),
                     )
                 else {
                     continue;
@@ -1004,7 +1067,12 @@ impl MovementController {
                             point: pair[1],
                             ..endpoint
                         };
-                        if self.confirms_floor_transition_crossing(&hint, from, to) {
+                        if self.transition_crossing_matches(
+                            &hint,
+                            from,
+                            to,
+                            TransitionQuery::Planning(stopped),
+                        ) {
                             crossed = true;
                         }
                     }
@@ -1067,6 +1135,111 @@ impl MovementController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires WOW_TEST_DATA extracted terrain, MMAP and VMAP"]
+    fn recorded_floor_crossing_keeps_exact_evidence_while_planner_uses_floor_cache() {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let c = MovementController::new_with_mmaps_and_vmaps(
+            TerrainSampler::new(root.join("maps")).unwrap(),
+            root.join("mmaps"),
+            root.join("vmaps"),
+        )
+        .unwrap()
+        .with_maximum_step(0.7);
+        let current = WorldPosition {
+            map: 0,
+            point: Vec3::new(-5_587.059_6, -509.998_72, 404.373_6),
+            orientation: -0.024_966_488,
+        };
+        let goal = Vec3::new(-5_590.81, -523.344, 399.735);
+        let request = GroundStaticJoinRequest {
+            context: GroundPreviewContext {
+                stamp: ValidityStamp::default(),
+                character: 1,
+            },
+            current,
+            destination: goal,
+            maximum_step: 0.7,
+            acceptable_range: 3.75,
+            use_3d_arrival: true,
+        };
+        let raw = c.plan_route_cancellable(current, goal, &|| false).unwrap();
+        let candidate = c
+            .plan_late_floor_transition(
+                &raw,
+                request,
+                &|| false,
+                |_, _| true,
+                |_, _| true,
+                (|_, _| true, |_| true),
+            )
+            .or_else(|| {
+                c.plan_floor_transition(
+                    &raw,
+                    request,
+                    &|| false,
+                    |_, _| true,
+                    |_, _| true,
+                    (|_, _| true, |_| true),
+                )
+            })
+            .unwrap();
+        let hint = &candidate.hint;
+        assert_eq!((hint.upper.polygon, hint.lower.polygon), (2731, 2690));
+        // Exact incoming pose, installed targets and budget from the ramp.
+        let from = WorldPosition {
+            point: Vec3::new(-5_582.370_6, -511.857_03, 404.373_6),
+            ..current
+        };
+        let target = Vec3::new(-5_582.437_5, -512.554_75, 404.373_6);
+        let after = Vec3::new(-5_582.499_5, -513.207_5, 404.154_33);
+        let points = vec![from.point, target, after];
+        let xyz: Vec<_> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
+        let surface = c.navigation.as_ref().unwrap().route_surfaces(0, &xyz);
+        let mut plan = planned_route(0, goal, points, surface).unwrap();
+        plan.replan_at_end = true;
+        plan.connector_prefix_len = xyz.len();
+        let probe = c.isolated_probe(0.698_238_6);
+        probe.install_checked_horizon_route(plan, from.point);
+        let movement = probe
+            .next_step_with_3d_arrival(from, goal, 3.75, LocomotionMode::Ground, true)
+            .unwrap()
+            .unwrap();
+        let to = WorldPosition {
+            point: movement.next,
+            ..from
+        };
+        assert_eq!(to.point, Vec3::new(-5_582.437, -512.552_06, 404.373_6));
+        assert!(probe.checked_floor_transition_dispatch(hint, from, to));
+        assert!(probe.confirms_floor_transition_crossing(hint, from, to));
+
+        // Hold exactly the mutex shared with a concurrent optional planner.
+        // No sleep or dependency on host scheduling.
+        let _planner = lock_recover(&c.floors);
+        assert!(
+            probe
+                .transition_contact(from.map, from.point, 0., hint.upper, &|| false)
+                .is_none()
+        );
+        assert!(!probe.confirms_floor_transition_crossing(hint, to, from));
+        let wrong_floor = WorldPosition {
+            point: Vec3 {
+                z: to.point.z - 4.,
+                ..to.point
+            },
+            ..to
+        };
+        assert!(!probe.confirms_floor_transition_crossing(hint, from, wrong_floor));
+        assert!(!c.checked_floor_transition_dispatch(hint, from, to));
+        assert!(
+            probe.checked_floor_transition_dispatch(hint, from, to),
+            "exact checked dispatch lost solely to the shared floor cache"
+        );
+        assert!(probe.confirms_floor_transition_crossing(hint, from, to));
+        probe.clear_route();
+        assert!(!probe.checked_floor_transition_dispatch(hint, from, to));
+    }
 
     #[test]
     fn directed_floor_portal_requires_actual_change_to_the_expected_side() {
