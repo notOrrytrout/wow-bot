@@ -785,6 +785,66 @@ impl FloorCache {
         }
     }
 
+    /// A lower contact on the same line may clear the foot of a ramp and
+    /// still lie within its support plane tolerance. This nominates a split
+    /// only. The caller must check both sweeps with the actual quantized feet.
+    pub(crate) fn low_ramp_approach(
+        &mut self,
+        root: &Path,
+        map: u32,
+        from: Vec3,
+        to: Vec3,
+        agent: GroundAgent,
+    ) -> Option<Vec3> {
+        let rise = to.z - from.z;
+        if rise <= CONTACT_EPSILON as f32
+            || rise > agent.low_riser()
+            || !agent.supports_grade(from, to)
+        {
+            return None;
+        }
+        let mut work = QueryWork::default();
+        let mut support = |point| {
+            let sample = self.floor_probe(root, map, point, Some(agent), &mut work, true)?;
+            let face = sample.best?;
+            (sample.complete
+                && !sample.ambiguous
+                && face.current()
+                && Self::contact_matches_pose(face.position.z, point))
+            .then_some(face)
+        };
+        let low = support(from)?;
+        let high = support(to)?;
+        if !low.same_placement(&high) || low.triangle == high.triangle {
+            return None;
+        }
+        // At a plane of unit normal n, vertical separation d projects
+        // to |n.z| * d. Leave the complete lower capsule radius clear.
+        let [a, b, c] = high.triangle;
+        let normal = cross(sub(b, a), sub(c, a));
+        let radius = f64::from(agent.radius);
+        let gap = radius * norm2(normal).sqrt() / normal[2].abs() - (radius + CONTACT_EPSILON);
+        if !gap.is_finite() || gap >= SUPPORT_MATCH_YARDS {
+            return None;
+        }
+        let desired = (gap.max(0.) + SUPPORT_MATCH_YARDS) * 0.5;
+        let separation = |p| Some(plane_height(low.triangle, p)? - plane_height(high.triangle, p)?);
+        let start = separation(as_point(from))?;
+        let end = separation(as_point(to))?;
+        if start <= SUPPORT_MATCH_YARDS || end >= 0. {
+            return None;
+        }
+        let t = (start - desired) / (start - end);
+        let at = |x: f32, y: f32| (f64::from(x) + t * (f64::from(y) - f64::from(x))) as f32;
+        let mid = Vec3::new(at(from.x, to.x), at(from.y, to.y), from.z);
+        let contact = support(mid)?;
+        (contact.same_placement(&low)
+            && contact.triangle == low.triangle
+            && contact.position != from
+            && contact.position != to)
+            .then_some(contact.position)
+    }
+
     pub(crate) fn contact_matches_pose(height: f32, pose: Vec3) -> bool {
         (height - pose.z).abs() <= CONTACT_EPSILON as f32
     }

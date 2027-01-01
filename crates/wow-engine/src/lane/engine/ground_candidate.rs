@@ -848,6 +848,34 @@ fn extend_existing_candidate(
     stop: &(dyn Fn() -> bool + Sync),
     capture_obstruction: bool,
 ) -> Option<CheckedGroundHorizon> {
+    extend_existing_candidate_with_end(
+        controller,
+        scope,
+        first,
+        history,
+        risk,
+        stop,
+        capture_obstruction,
+    )
+    .map(|(chain, _)| chain)
+}
+
+/// Return an independently observed unsupported terminal separately from the
+/// existing continuation classification. A bounded/cancelled extension does
+/// not become a failed direction and a positive tail does not mean arrival.
+fn extend_existing_candidate_with_end(
+    controller: &wow_navigation::MovementController,
+    scope: CandidateScope,
+    first: &CheckedGroundHorizon,
+    history: &Trail,
+    risk: &GroundRouteRisk,
+    stop: &(dyn Fn() -> bool + Sync),
+    capture_obstruction: bool,
+) -> Option<(
+    CheckedGroundHorizon,
+    Option<wow_navigation::GroundUnsupportedEnd>,
+)> {
+    let mut unsupported = None;
     let mut projected = history.clone();
     let mut here = scope.request.current;
     let mut leg = first.clone();
@@ -880,6 +908,7 @@ fn extend_existing_candidate(
         let hint = leg.continuation_hint.clone();
         chain.push(leg);
         if let Some(next) = existing {
+            unsupported = None;
             leg = *next;
             continue;
         }
@@ -911,6 +940,10 @@ fn extend_existing_candidate(
                 risk.allows_step(from, to)
             })
         };
+        unsupported = diagnostic
+            .unsupported_end()
+            .filter(|end| next.as_ref().map_or(here, |leg| leg.endpoint) == end.from())
+            .cloned();
         let Some(next) = next else {
             if capture_obstruction
                 && !stop()
@@ -946,7 +979,170 @@ fn extend_existing_candidate(
         leg.prepared = next;
         next = Some(Box::new(leg));
     }
-    next.map(|leg| *leg)
+    next.map(|leg| (*leg, unsupported))
+}
+
+/// Inspect the original already checked corridor only in the caller's
+/// optional budget. Preserve the exact failed sweep, not a blocked direction,
+/// unsupported polygon, or hypothetical progress in actual movement history.
+pub(super) fn inspect_unsupported_continuation(
+    controller: &wow_navigation::MovementController,
+    scope: CandidateScope,
+    first: &CheckedGroundHorizon,
+    history: &Trail,
+    risk: &GroundRouteRisk,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<(CheckedGroundHorizon, wow_navigation::GroundUnsupportedEnd)> {
+    let (chain, end) =
+        extend_existing_candidate_with_end(controller, scope, first, history, risk, stop, true)?;
+    let end = end?;
+    let evidence = CandidateEvidence::observe(
+        scope,
+        CandidateSource::Ordinary,
+        Some(&chain),
+        false,
+        history,
+        risk,
+    );
+    (evidence.admits_ordinary_incumbent()
+        && evidence.observation.endpoint == Some(end.from())
+        && !matches!(
+            evidence.observation.continuation,
+            GroundObservedContinuation::Arrived
+        )
+        && checked_chain_assets_current(&chain)
+        && !stop())
+    .then_some((chain, end))
+}
+
+type CheckedContact = (
+    wow_domain::Vec3,
+    Option<wow_navigation::detour::SurfaceIdentity>,
+);
+
+/// The proposed distant contact must be on the actual checked alternative,
+/// not just in its raw A* via list, and the worker must check onward movement
+/// beyond it. Use the actual checked surface and contact, rather than a
+/// raw corridor digest: different contacts can use the same wide portal.
+fn reached_distinct_contact(
+    old: &[CheckedContact],
+    new: &[CheckedContact],
+    contact: wow_domain::Vec3,
+    surface: wow_navigation::detour::SurfaceIdentity,
+    maximum_step: f32,
+) -> bool {
+    let planar = |a: wow_domain::Vec3, b: wow_domain::Vec3| (a.x - b.x).hypot(a.y - b.y);
+    if !maximum_step.is_finite()
+        || maximum_step <= 0.
+        || old.iter().any(|(p, _)| planar(*p, contact) <= maximum_step)
+    {
+        return false;
+    }
+    new.iter().enumerate().any(|(i, (p, support))| {
+        *support == Some(surface)
+            && planar(*p, contact) <= maximum_step
+            && new[i..]
+                .windows(2)
+                .map(|pair| pair[0].0.distance(pair[1].0))
+                .sum::<f32>()
+                > maximum_step
+    })
+}
+
+fn checked_chain_points(first: &CheckedGroundHorizon) -> Option<Vec<CheckedContact>> {
+    let mut chain = Vec::new();
+    let mut leg = first;
+    for i in 0..4 {
+        chain.extend(
+            leg.segment
+                .points()
+                .iter()
+                .copied()
+                .zip(
+                    leg.segment
+                        .checked_segment_surfaces()?
+                        .iter()
+                        .map(|s| s.map(|s| s.identity)),
+                )
+                .skip(usize::from(i != 0)),
+        );
+        let Some(next) = leg.prepared.as_deref() else {
+            return Some(chain);
+        };
+        leg = next;
+    }
+    None
+}
+
+/// Scoped comparison against a completed unsupported end, not a new general
+/// KnownNegative kind. A checked departure through a distinct own-ground
+/// contact beyond the failed range must have an independently checked
+/// successor. It is only a usable prefix; unexamined tail stays unexamined.
+pub(super) struct FarContinuationComparison<'a> {
+    pub scope: CandidateScope,
+    pub incumbent: &'a CheckedGroundHorizon,
+    pub failed: &'a wow_navigation::GroundUnsupportedEnd,
+    pub via: wow_domain::Vec3,
+}
+
+pub(super) fn prove_distinct_far_continuation(
+    controller: &wow_navigation::MovementController,
+    comparison: FarContinuationComparison<'_>,
+    first: &CheckedGroundHorizon,
+    history: &Trail,
+    risk: &GroundRouteRisk,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<CheckedGroundHorizon> {
+    let FarContinuationComparison {
+        scope,
+        incumbent: old,
+        failed: end,
+        via,
+    } = comparison;
+    let request = scope.request;
+    let from = request.current.point;
+    let planar = |p: wow_domain::Vec3| (p.x - from.x).hypot(p.y - from.y);
+    if stop() || planar(via) < planar(end.to()) {
+        return None;
+    }
+    let surface = controller.ground_surface_identity(wow_domain::WorldPosition {
+        point: via,
+        ..request.current
+    })?;
+    let (mut chain, terminal) =
+        extend_existing_candidate_with_end(controller, scope, first, history, risk, stop, true)?;
+    let evidence = CandidateEvidence::observe(
+        scope,
+        CandidateSource::VisionVia,
+        Some(&chain),
+        false,
+        history,
+        risk,
+    );
+    if terminal.is_some()
+        || !evidence.admits_ordinary_incumbent()
+        || !(evidence.observation.continuation == GroundObservedContinuation::Arrived
+            || (evidence.observation.checked_strips == 4
+                && evidence.observation.continuation == GroundObservedContinuation::PositiveTail))
+        || !checked_chain_assets_current(old)
+        || !checked_chain_assets_current(&chain)
+    {
+        return None;
+    }
+    let old_points = checked_chain_points(old)?;
+    let points = checked_chain_points(&chain)?;
+    // The projected contact lies beyond the rejected range, and its actual
+    // checked successor—not a longer or shorter raw graph cost—is required.
+    // An alternate can be shorter; do not reward extra travel.
+    if !reached_distinct_contact(&old_points, &points, via, surface, request.maximum_step)
+        || !controller.revalidate_unsupported_end(request, end, stop)
+        || !controller.rebase_checked_ground_horizon(&mut chain, request.current)
+        || !checked_chain_assets_current(&chain)
+        || stop()
+    {
+        return None;
+    }
+    Some(chain)
 }
 
 #[cfg(test)]
@@ -1951,6 +2147,63 @@ fn prove_localized_body_avoidance(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn far_continuation_requires_distinct_checked_contact_and_onward_leg() {
+        use wow_domain::Vec3;
+        use wow_navigation::detour::SurfaceIdentity;
+        let floor = |polygon| SurfaceIdentity {
+            map_id: 1,
+            tile: [0, 0, 0],
+            polygon,
+        };
+        let a = floor(1);
+        let b = floor(2);
+        let p = |x, y, surface| (Vec3::new(x, y, 0.), Some(surface));
+        // Same ordered portal, physically different crossing contacts.
+        let old = [p(0., 0., a), p(1., 0., a), p(2., 0., b), p(3., 0., b)];
+        let new = [p(0., 0., a), p(1., 2., a), p(2., 2., b), p(3., 2., b)];
+        assert!(super::reached_distinct_contact(
+            &old,
+            &new,
+            Vec3::new(2., 2., 0.),
+            b,
+            0.7
+        ));
+        assert!(!super::reached_distinct_contact(
+            &old,
+            &new,
+            Vec3::new(2., 2., 0.),
+            a,
+            0.7
+        ));
+        assert!(!super::reached_distinct_contact(
+            &old,
+            &new[..3],
+            Vec3::new(2., 2., 0.),
+            b,
+            0.7
+        ));
+        // Different raw via metadata cannot make the same physical contact a
+        // new branch or suppress another crossing of that portal.
+        let alias = [p(0., 0., a), p(1., 0.1, a), p(2., 0.1, b), p(3., 0., b)];
+        assert!(!super::reached_distinct_contact(
+            &old,
+            &alias,
+            Vec3::new(2., 0.1, 0.),
+            b,
+            0.7
+        ));
+        // Mirrored crossing must be treated just like the first one.
+        let other = [p(0., 0., a), p(1., -2., a), p(2., -2., b), p(3., -2., b)];
+        assert!(super::reached_distinct_contact(
+            &old,
+            &other,
+            Vec3::new(2., -2., 0.),
+            b,
+            0.7
+        ));
+    }
+
     #[test]
     fn normal_separation_contacts_interleave_without_losing_legacy_or_duplicates() {
         use wow_domain::Vec3;

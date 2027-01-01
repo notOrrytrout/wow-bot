@@ -108,6 +108,26 @@ struct GeometryTile {
     identity: AssetIdentity,
 }
 
+impl GeometryTile {
+    fn matches_surface(&self, map: u32, s: super::surface::RouteSurface) -> bool {
+        let h = &self.geometry.header;
+        s.identity.map_id == map
+            && self.identity == s.asset_identity
+            && s.identity.tile == [h.x, h.y, h.layer]
+            && s.kind == SurfaceKind::Ground
+            && self
+                .geometry
+                .polygons
+                .get(s.identity.polygon)
+                .is_some_and(|p| {
+                    p.walkable(false)
+                        && SurfaceKind::from_flags(p.flags) == SurfaceKind::Ground
+                        && p.flags == s.flags
+                        && p.area == s.area
+                })
+    }
+}
+
 impl<'a> GeometryBatch<'a> {
     fn new(navigation: &'a NavigationData, map_id: u32) -> Self {
         Self {
@@ -878,6 +898,152 @@ impl NavigationData {
                 .collect(),
         );
         Some(evidence)
+    }
+
+    /// A named, reciprocal portal must cover the whole executed chord on
+    /// the two exact cells. Passing close to their corner isn't sufficient.
+    pub(crate) fn supported_portal_chord(
+        &self,
+        map: u32,
+        pair: [super::surface::RouteSurface; 2],
+        points: [wow_domain::Vec3; 2],
+    ) -> bool {
+        let check = || {
+            let [left, right] = pair;
+            if left.identity.tile != right.identity.tile
+                || left.asset_identity != right.asset_identity
+            {
+                return None;
+            }
+            let mut batch = GeometryBatch::new(self, map);
+            let [a, b] = points.map(|p| [p.x, p.y, p.z]);
+            let tile = batch.tile_at(a)?;
+            if !pair.iter().all(|&s| tile.matches_surface(map, s)) {
+                return None;
+            }
+            let tile = &tile.geometry;
+            let chord = [
+                DetourPoint::from_wow(a[0], a[1], a[2]).ok()?,
+                DetourPoint::from_wow(b[0], b[1], b[2]).ok()?,
+            ];
+            let (start, exit) =
+                footprint_interval(chord, &tile.polygon_points(left.identity.polygon)?)?;
+            let (enter, end) =
+                footprint_interval(chord, &tile.polygon_points(right.identity.polygon)?)?;
+            (start == 0. && exit >= enter && end == 1. && batch.is_current()).then_some(())
+        };
+        check().is_some()
+    }
+
+    /// Every executed sample must lie in the same current convex cell. Its
+    /// complete intervening chords are then contained; point-nearness is not
+    /// evidence of an open passage outside the footprint.
+    pub(crate) fn contained_in_ground_footprint(
+        &self,
+        map: u32,
+        s: super::surface::RouteSurface,
+        path: &[wow_domain::Vec3],
+    ) -> bool {
+        let check = || {
+            let first = *path.first()?;
+            let mut batch = GeometryBatch::new(self, map);
+            let tile = batch.tile_at([first.x, first.y, first.z])?;
+            if !tile.matches_surface(map, s) {
+                return None;
+            }
+            let poly = tile.geometry.polygon_points(s.identity.polygon)?;
+            for p in path {
+                let p = DetourPoint::from_wow(p.x, p.y, p.z).ok()?;
+                if footprint_interval([p, p], &poly) != Some((0., 1.)) {
+                    return None;
+                }
+            }
+            batch.is_current().then_some(())
+        };
+        check().is_some()
+    }
+
+    /// Advisory only. A generated waypoint just off both neighboring footprints
+    /// can miss a finite portal. Both alternate chords must be completely
+    /// inside their respective convex walkable ground polygons. No off-mesh
+    /// or different-floor cell authorizes a replacement.
+    pub(crate) fn supported_portal_turn(
+        &self,
+        map: u32,
+        points: [wow_domain::Vec3; 3],
+        surfaces: [super::surface::RouteSurface; 3],
+    ) -> Option<wow_domain::Vec3> {
+        let [left, mid, right] = surfaces;
+        if left.identity.map_id != map
+            || right.identity.map_id != map
+            || mid.identity != right.identity
+            || left.identity == right.identity
+            || left.identity.tile != right.identity.tile
+            || left.asset_identity != right.asset_identity
+            || mid.asset_identity != right.asset_identity
+            || !surfaces
+                .iter()
+                .all(|p| p.kind == super::surface::SurfaceKind::Ground)
+        {
+            return None;
+        }
+        let [a, b, c] = points.map(|p| [p.x, p.y, p.z]);
+        let mut batch = GeometryBatch::new(self, map);
+        let tile = batch.tile_at(a)?;
+        if !surfaces.iter().all(|&s| tile.matches_surface(map, s)) {
+            return None;
+        }
+        let tile = &tile.geometry;
+        let l = left.identity.polygon;
+        let r = right.identity.polygon;
+        if !tile
+            .polygons
+            .get(l)?
+            .neighbors
+            .iter()
+            .any(|&id| usize::from(id) == r + 1)
+        {
+            return None;
+        }
+        let lp = tile.polygon_points(l)?;
+        let rp = tile.polygon_points(r)?;
+        let [a, b, c] = [a, b, c].map(|p| DetourPoint::from_wow(p[0], p[1], p[2]).ok());
+        let (a, b, c) = (a?, b?, c?);
+        let inside = |p, poly: &[DetourPoint]| footprint_interval([p, p], poly) == Some((0., 1.));
+        if !inside(a, &lp) || !inside(c, &rp) || inside(b, &lp) || inside(b, &rp) {
+            return None;
+        }
+        // Never infer a negative if another compatible ground polygon actually
+        // contains the sample. Radius zero requests this point's spatial bucket.
+        let (bx, by, bz) = b.to_wow();
+        for id in tile.nearby_with_extent([bx, by, bz], 0.) {
+            let p = &tile.polygons[id];
+            if p.walkable(false)
+                && super::surface::SurfaceKind::from_flags(p.flags)
+                    == super::surface::SurfaceKind::Ground
+                && inside(b, &tile.polygon_points(id)?)
+                && tile
+                    .surface_height(id, b.x, b.z)
+                    .is_some_and(|h| (h - b.y).abs() <= crate::vmap::FLOOR_MATCH_YARDS)
+            {
+                return None;
+            }
+        }
+        let mut common = lp.iter().filter(|p| rp.contains(p));
+        let (v, w) = (common.next()?, common.next()?);
+        if common.next().is_some() {
+            return None;
+        }
+        let near = |p: &DetourPoint| (p.x - b.x).hypot(p.z - b.z);
+        let v = if near(v) < near(w) { v } else { w };
+        if footprint_interval([a, *v], &lp) != Some((0., 1.))
+            || footprint_interval([*v, c], &rp) != Some((0., 1.))
+            || !batch.is_current()
+        {
+            return None;
+        }
+        let (x, y, z) = v.to_wow();
+        Some(wow_domain::Vec3::new(x, y, z))
     }
 
     // Two non-neighbor ground polygons can touch at just one vertex. A

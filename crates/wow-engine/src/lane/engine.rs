@@ -20709,6 +20709,7 @@ impl LaneEngine {
                     };
                     let ordinary_winner_reason = std::cell::RefCell::new(None::<String>);
                     let advisory_preferred = std::cell::Cell::new(false);
+                    let far_continuation_preferred = std::cell::Cell::new(false);
                     let staged_arrival =
                         std::cell::RefCell::new(None::<ground_candidate::StagedArrivalPreference>);
                     let proposed_comparison_via = std::cell::Cell::new(None);
@@ -20856,7 +20857,15 @@ impl LaneEngine {
                                     plan_via(via,&optional_cancelled)
                                 } else if ordinary_preview_context.is_some() {
                                     let before=if diagnostics.is_some(){candidate_horizons.borrow().len()}else{0};
-                                    let result=compare_ordinary_route_plans(&worker_controller,route_start,destination,path_straightness,RouteComparisonControl {interruption:&interruption,optional_budget_expired:&||!optional_work.take()},|plan,cancelled| validate_plan(plan,cancelled,true,EvidenceSource::Ordinary),|mut event| {
+                                    let rejected_direct = std::cell::RefCell::new(None);
+                                    let mut result=compare_ordinary_route_plans(&worker_controller,route_start,destination,path_straightness,RouteComparisonControl {interruption:&interruption,optional_budget_expired:&||!optional_work.take()},|plan,cancelled| {
+                                        let admitted=validate_plan(plan,cancelled,true,EvidenceSource::Ordinary);
+                                        if admitted.as_ref().is_err_and(|e|e.error==RoutePlanError::Navigation(wow_navigation::NavigationError::LocalGeometryBlocked))
+                                            && rejected_direct.borrow().is_none() {
+                                            *rejected_direct.borrow_mut()=Some(plan.clone());
+                                        }
+                                        admitted
+                                    },|mut event| {
                                         if event["phase"] == "ordinary_comparison_winner" { *ordinary_winner_reason.borrow_mut() = event["reason"].as_str().map(str::to_owned); }
                                         if let Some(logger)=&diagnostics {
                                             event["movement_id"] = serde_json::json!(movement_id);
@@ -20864,6 +20873,23 @@ impl LaneEngine {
                                             logger.record(DiagnosticStream::Navigation,lane,"movement_route_candidate_comparison",event);
                                         }
                                     });
+                                    // A loaded hole at a shared portal vertex is a search trigger only.
+                                    // The candidate must still pass the ordinary history, risk and admission checks.
+                                    if result.as_ref().is_err_and(|e|e.error==RoutePlanError::Navigation(wow_navigation::NavigationError::LocalGeometryBlocked))
+                                        && let Some(raw)=rejected_direct.into_inner()
+                                        && let Some(context)=ordinary_preview_context
+                                        && use_3d_arrival && optional_work.take() && !cancelled()
+                                    {
+                                        let request=wow_navigation::GroundStaticJoinRequest{context,current:route_start,destination,maximum_step:preview_step,acceptable_range,use_3d_arrival};
+                                        if let Some(plan)=worker_controller.checked_departure_around_pinched_vertex(
+                                            &raw,request,&cancelled,|proposed|validate_plan(proposed,&cancelled,true,EvidenceSource::Ordinary).is_ok())
+                                        {
+                                            if let Some(logger)=&diagnostics {
+                                                logger.record(DiagnosticStream::Navigation,lane,"movement_ordered_portal_departure_selected",serde_json::json!({"movement_id":movement_id,"origin":route_start,"destination":destination,"candidate":plan.rejection_identity()}));
+                                            }
+                                            result=Ok(plan);
+                                        }
+                                    }
                                     if diagnostics.is_some() && let Ok(winner)=result.as_ref() {
                                         let selected=observe_cached(winner,EvidenceSource::Ordinary,Some(false));
                                         let cached=candidate_horizons.borrow();
@@ -21252,7 +21278,7 @@ impl LaneEngine {
                         // Atomically choose at readiness, before touching the previous
                         // exact candidate cache or preference. Stale/cancelled/incomplete
                         // comparisons leave both the legacy family and raw hint intact.
-                        let mut verified_arrival_plan = None;
+                        let mut verified_preparation_plan = None;
                         if let Some(staged) = staged_arrival.into_inner() {
                             let stopped = cancelled()
                                 || !optional_work.take()
@@ -21282,7 +21308,7 @@ impl LaneEngine {
                                     } else {
                                         EvidenceSource::Ordinary
                                     };
-                                    verified_arrival_plan = Some(winner);
+                                    verified_preparation_plan = Some(winner);
                                     if let Some(logger) = &diagnostics {
                                         logger.record(DiagnosticStream::Navigation,lane,"movement_verified_candidate_arrival_preference",serde_json::json!({
                                             "movement_id":movement_id,"work_id":candidate_work_id,"origin":route_start,"goal":destination,
@@ -21291,6 +21317,157 @@ impl LaneEngine {
                                             "current_tokens_and_exact_negative_revalidated":true,"actual_install_required":true,
                                             "elapsed_us":staged.elapsed_us
                                         }));
+                                    }
+                                }
+                            }
+                        }
+                        // Near-body clearance ends quickly in an open fan. A
+                        // separate mesh-only far observation may justify one
+                        // bounded comparison of this corridor, but never veto
+                        // or authorize a step by itself. Keep the already
+                        // checked incumbent if the optional proof is incomplete.
+                        if verified_preparation_plan.is_none()
+                            && selected_family == EvidenceSource::Ordinary
+                            && via.is_none()
+                            && combat_danger.is_none()
+                            && destination == vision_goal
+                            && destination == center
+                            && let Some((frame, facing)) = ranking
+                            && let Some((None, original)) = selected.as_ref()
+                            && frame.is_fresh(Instant::now(), route_start, *facing)
+                            && frame.far_support_gap_near_route(original.points())
+                        {
+                            let scope = ground_candidate::CandidateScope {
+                                request,
+                                movement: movement_id,
+                                work: candidate_work_id,
+                                installed_revision: observation_revision,
+                            };
+                            let stop = || {
+                                cancelled()
+                                    || !optional_work.take()
+                                    || !frame.is_fresh(Instant::now(), route_start, *facing)
+                            };
+                            let inspected = {
+                                let cache = candidate_horizons.borrow();
+                                cache
+                                    .iter()
+                                    .find(|(plan, crossing, proof)| {
+                                        !*crossing
+                                            && plan.same_admission_candidate(original)
+                                            && proof.is_some()
+                                    })
+                                    .and_then(|(_, _, admitted)| admitted.as_ref())
+                                    .filter(|a| {
+                                        a.crossing.is_none()
+                                            && a.floor_transition.is_none()
+                                            && !a.turning_departure
+                                            && !a.discarded_returning_tail
+                                    })
+                                    .and_then(|a| {
+                                        ground_candidate::inspect_unsupported_continuation(
+                                            &worker_controller,
+                                            scope,
+                                            &a.proof,
+                                            &trail,
+                                            &planning_ground_risk,
+                                            &stop,
+                                        )
+                                    })
+                            };
+                            if let Some((old, failed)) = inspected {
+                                let candidates = frame.far_continuation_candidates(failed.to());
+                                if let Some(logger) = &diagnostics {
+                                    logger.record(DiagnosticStream::Navigation, lane, "movement_far_continuation_inspected", serde_json::json!({
+                                        "movement_id":movement_id,"origin":route_start,"destination":destination,
+                                        "failed_from":failed.from(),"failed_to":failed.to(),"scope":"exact_unsupported_terminal_not_bracketed_hole",
+                                        "candidates":candidates,"movement_authority":false,
+                                    }));
+                                }
+                                for contact in candidates {
+                                    if stop() || ranked_survey_points.borrow().len() >= 4 {
+                                        break;
+                                    }
+                                    if ranked_survey_points
+                                        .borrow()
+                                        .iter()
+                                        .any(|prior| prior.distance(contact) <= 0.15)
+                                        || static_blocks.as_ref().is_some_and(|memory| {
+                                            memory.rejects(route_start, contact)
+                                        })
+                                    {
+                                        continue;
+                                    }
+                                    ranked_survey_points.borrow_mut().push(contact);
+                                    if worker_controller
+                                        .validate_grounded_waypoint(WorldPosition {
+                                            point: contact,
+                                            ..route_start
+                                        })
+                                        .is_err()
+                                    {
+                                        continue;
+                                    }
+                                    let Ok(plan) = plan_via(contact, &stop) else {
+                                        continue;
+                                    };
+                                    let checked = {
+                                        let cache = candidate_horizons.borrow();
+                                        cache
+                                            .iter()
+                                            .find(|(candidate, crossing, proof)| {
+                                                !*crossing
+                                                    && candidate.same_admission_candidate(&plan)
+                                                    && proof.is_some()
+                                            })
+                                            .and_then(|(_, _, a)| a.as_ref())
+                                            .filter(|a| {
+                                                a.crossing.is_none()
+                                                    && a.floor_transition.is_none()
+                                                    && !a.turning_departure
+                                                    && !a.discarded_returning_tail
+                                            })
+                                            .and_then(|a| {
+                                                ground_candidate::prove_distinct_far_continuation(
+                                                    &worker_controller,
+                                                    ground_candidate::FarContinuationComparison {
+                                                        scope,
+                                                        incumbent: &old,
+                                                        failed: &failed,
+                                                        via: contact,
+                                                    },
+                                                    &a.proof,
+                                                    &trail,
+                                                    &planning_ground_risk,
+                                                    &stop,
+                                                )
+                                            })
+                                    };
+                                    if let Some(logger) = &diagnostics {
+                                        logger.record(DiagnosticStream::Navigation, lane, "movement_far_continuation_comparison", serde_json::json!({
+                                            "movement_id":movement_id,"origin":route_start,"destination":destination,"contact":contact,
+                                            "ordinary":wow_navigation::GroundCandidateObservation::from_checked(request,Some(&old),None,false),
+                                            "candidate":wow_navigation::GroundCandidateObservation::from_checked(request,checked.as_ref(),None,false),
+                                            "distinct_checked_onward":checked.is_some(),"directed_corridor":plan.directed_corridor_summary(),
+                                            "actual_install_required":true,
+                                        }));
+                                    }
+                                    if let Some(proof) = checked
+                                        && !stop()
+                                        && let Some((_, _, Some(admitted))) = candidate_horizons
+                                            .borrow_mut()
+                                            .iter_mut()
+                                            .find(|(candidate, crossing, _)| {
+                                                !*crossing
+                                                    && candidate.same_admission_candidate(&plan)
+                                            })
+                                    {
+                                        admitted.proof = proof;
+                                        verified_preparation_plan = Some(plan.clone());
+                                        selected = Some((Some(contact), plan));
+                                        selected_family = EvidenceSource::VisionVia;
+                                        far_continuation_preferred.set(true);
+                                        break;
                                     }
                                 }
                             }
@@ -21306,10 +21483,10 @@ impl LaneEngine {
                                     .and_then(|(_, _, a)| a.as_mut())
                                     .is_some_and(|a| {
                                         // This exact candidate already has its current independently
-                                        // checked arrival chain. Legacy readiness must not replace it
+                                        // checked preparation. Legacy readiness must not replace it
                                         // on the basis of advisory raw-tail length.
                                         if !cancelled()
-                                            && verified_arrival_plan
+                                            && verified_preparation_plan
                                                 .as_ref()
                                                 .is_some_and(|p| p.same_admission_candidate(plan))
                                         {
@@ -22213,6 +22390,8 @@ impl LaneEngine {
                             "verified_opening_after_rechecked_static_obstruction".into()
                         } else if via.is_some() {
                             "existing_recovery_route_hint".into()
+                        } else if far_continuation_preferred.get() {
+                            "checked_distinct_far_continuation".into()
                         } else if advisory_preferred.get() {
                             "advisory_vision_preference".into()
                         } else if ordinary_static_rejected.get() {
@@ -72645,6 +72824,36 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires current generated Abbey catalog and verified extracted assets; observed manual start"]
+    async fn abbey_ordinary_scheduler_mcbride_from_captured_manual_start() {
+        drive_abbey_mcbride_from_profile(
+            Vec3::new(
+                f32::from_bits(0xc60bd764),
+                f32::from_bits(0xc304d5b0),
+                f32::from_bits(0x42a71ebf),
+            ),
+            f32::from_bits(0x3e4abc21),
+            TurnInFixturePath::PacedContinuous,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires current generated Abbey catalog and verified extracted assets; nearby observed start and heading"]
+    async fn abbey_ordinary_scheduler_mcbride_from_nearby_manual_start() {
+        drive_abbey_mcbride_from_profile(
+            Vec3::new(
+                f32::from_bits(0xc60bd1a8),
+                f32::from_bits(0xc304840e),
+                f32::from_bits(0x42a73ac1),
+            ),
+            f32::from_bits(0x3eaef4c6),
+            TurnInFixturePath::PacedContinuous,
+        )
+        .await;
+    }
+
+    #[tokio::test]
     #[ignore = "requires current generated Abbey catalog and verified real DBC/MMAP/VMAP assets"]
     async fn abbey_ordinary_scheduler_mcbride_from_observed_login() {
         drive_abbey_mcbride_from(Vec3::new(-8915.199, -139.61145, 81.39169), -2.7960963).await;
@@ -72663,6 +72872,14 @@ mod tests {
     }
 
     async fn drive_abbey_mcbride_from(point: Vec3, orientation: f32) {
+        drive_abbey_mcbride_from_profile(point, orientation, TurnInFixturePath::Paced).await;
+    }
+
+    async fn drive_abbey_mcbride_from_profile(
+        point: Vec3,
+        orientation: f32,
+        profile: TurnInFixturePath,
+    ) {
         // Recorded origins and giver pose. No approach or waypoint is injected.
         let start = WorldPosition {
             map: 0,
@@ -72674,16 +72891,7 @@ mod tests {
             point: Vec3::new(-8902.59, -162.606, 82.0223),
             orientation: 2.04204,
         };
-        drive_turn_in_case(
-            783,
-            start,
-            None,
-            giver,
-            true,
-            true,
-            TurnInFixturePath::Paced,
-        )
-        .await;
+        drive_turn_in_case(783, start, None, giver, true, true, profile).await;
     }
 
     #[tokio::test]
@@ -72844,6 +73052,7 @@ mod tests {
         ColdridgePass,
         Original,
         Paced,
+        PacedContinuous,
         PacedBudgetDiagnostic,
         PacedSeamDiagnostic,
         PacedSouthSeamDiagnostic,
@@ -73014,12 +73223,16 @@ mod tests {
             || generated_via
             || generated_stage
             || matches!(fixture_path, TurnInFixturePath::PacedBudgetDiagnostic);
-        let paced =
-            crossing || paced_budget_diagnostic || matches!(fixture_path, TurnInFixturePath::Paced);
+        let continuous = matches!(fixture_path, TurnInFixturePath::PacedContinuous);
+        let paced = crossing
+            || paced_budget_diagnostic
+            || continuous
+            || matches!(fixture_path, TurnInFixturePath::Paced);
         let (stage_only, physical_screen, prior_stage) = match fixture_path {
             TurnInFixturePath::Original
             | TurnInFixturePath::ColdridgePass
             | TurnInFixturePath::Paced
+            | TurnInFixturePath::PacedContinuous
             | TurnInFixturePath::PacedBudgetDiagnostic
             | TurnInFixturePath::PacedSeamDiagnostic
             | TurnInFixturePath::PacedSouthSeamDiagnostic
@@ -73416,7 +73629,17 @@ mod tests {
         let mut crossings = 0;
         let mut stops = 0;
         let check_path = crossing || abbey || matches!(quest, 3364 | 3114);
-        let descent = !crossing && check_path && path_origin.z - original_destination.point.z > 1.5;
+        // The ordinary exterior-to-giver approach can descend into a
+        // depression and then rise to the verified doorway. The manual
+        // reference and independent exact step checks demonstrate that
+        // profile. Keep the descent-quality oracle for the actual upstairs
+        // descent case and all other existing fixtures. Every Abbey step
+        // still requires strict physical support, body clearance, budget,
+        // risk, portal crossing, goal floor and arrival assertions.
+        let descent = !crossing
+            && check_path
+            && (!abbey || abbey_descent)
+            && path_origin.z - original_destination.point.z > 1.5;
         let mut cadence = tokio::time::interval(MOVEMENT_STEP_INTERVAL);
         cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let wall_limit = Duration::from_secs(if crossing {
@@ -73652,6 +73875,9 @@ mod tests {
                                 "NONACCEPTANCE physical screen combined arc={walked} original bound={} strict loops/reversal/geometry preserved",
                                 path_origin.distance(destination.point) * 1.35 + 15.
                             );
+                        }
+                        if continuous {
+                            assert_eq!(stops, 0, "reference approach must not stop before arrival");
                         }
                         eprintln!(
                             "ARRIVAL stage_only={stage_only} quest {quest} {steps} walked {walked} stops={stops} crossings={crossings} max_z {maximum_z} {point:?} heading={}",

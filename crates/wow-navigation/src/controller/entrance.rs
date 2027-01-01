@@ -1005,6 +1005,140 @@ impl MovementController {
         Ok(None)
     }
 
+    /// A projected start can land one mesh cell behind the observed feet.
+    /// Only after a physical obstruction, try the existing contact fractions on the next
+    /// portal from the occupied cell. The graph nominates the contacts;
+    /// measured support, clearance and risk still authorize every step.
+    pub(super) fn checked_portal_leg(
+        &self,
+        hint: &PlannedRoute,
+        request: GroundStaticJoinRequest,
+        stop: &(dyn Fn() -> bool + Sync),
+        allowed: &impl Fn(WorldPosition, Vec3) -> bool,
+    ) -> Option<CheckedGroundHorizon> {
+        let mut diagnostic = GroundHorizonDiagnostic::default();
+        if let Some(proof) =
+            self.checked_ground_horizon_observed(hint, request, stop, allowed, &mut diagnostic)
+        {
+            return Some(proof);
+        }
+        if stop()
+            || diagnostic.observed_negative?.key.kind != GroundKnownNegativeKind::StaticBlocked
+        {
+            return None;
+        }
+        let current = request.current;
+        let nav = self.navigation.as_ref()?;
+        let [corridor] = hint.directed_corridor()? else {
+            return None;
+        };
+        let [projected, exit, ..] = corridor.edges.as_slice() else {
+            return None;
+        };
+        let samples = [[current.point.x, current.point.y, current.point.z]];
+        let from = nav
+            .route_surfaces_cancellable(current.map, &samples, stop)
+            .ok()?
+            .pop()??;
+        if !corridor.assets_current()
+            || current.point != corridor.requested_origin
+            || current.map != corridor.map
+            || corridor.requested_goal != request.destination
+            || projected.to != exit.from
+            || projected.from.identity == from.identity
+            || !exit.from.matches_checked(from)
+            || exit.to.identity == from.identity
+            || !nav.contained_in_ground_footprint(current.map, from, &[current.point])
+        {
+            return None;
+        }
+        let boundary = exit.boundary?;
+        let [a, b] = boundary;
+        for fraction in PORTAL_CONTACT_FRACTIONS {
+            let vertex = Vec3::new(
+                a.x + (b.x - a.x) * fraction,
+                a.y + (b.y - a.y) * fraction,
+                a.z + (b.z - a.z) * fraction,
+            );
+            if stop() {
+                return None;
+            }
+            let Some(agent) = nav.ground_agent(
+                current.map,
+                &[current.point, vertex].map(|p| [p.x, p.y, p.z]),
+            ) else {
+                continue;
+            };
+            let Ok(contact) = self.resolve_ground_z(
+                WorldPosition {
+                    point: vertex,
+                    ..current
+                },
+                GroundZMode::PhysicalSupport(agent),
+                stop,
+            ) else {
+                continue;
+            };
+            let points = vec![current.point, contact.point, request.destination];
+            let xyz = points.iter().map(|p| [p.x, p.y, p.z]).collect::<Vec<_>>();
+            let Ok(surfaces) = nav.route_surfaces_cancellable(current.map, &xyz, stop) else {
+                continue;
+            };
+            let Ok(candidate) = planned_route(current.map, request.destination, points, surfaces)
+            else {
+                continue;
+            };
+            let mut alternative = GroundHorizonDiagnostic::default();
+            let Some(proof) = self.checked_ground_horizon_observed(
+                &candidate,
+                request,
+                stop,
+                allowed,
+                &mut alternative,
+            ) else {
+                if alternative.step_reason == Some("step_risk") {
+                    return None;
+                }
+                continue;
+            };
+            let pts = proof.segment.points();
+            let Some(to) = proof
+                .segment
+                .checked_segment_surfaces()
+                .and_then(|s| *s.last()?)
+            else {
+                continue;
+            };
+            if exit.to.matches_checked(to)
+                && let Some(i) = pts.windows(2).position(|w| {
+                    crosses_exact_ground_portal(
+                        &[
+                            WorldPosition {
+                                point: w[0],
+                                ..current
+                            },
+                            WorldPosition {
+                                point: w[1],
+                                ..current
+                            },
+                        ],
+                        boundary,
+                    )
+                })
+                && i + 2 < pts.len()
+                && nav.supported_portal_chord(current.map, [from, to], [pts[i], pts[i + 1]])
+                && nav.contained_in_ground_footprint(current.map, from, &pts[..=i])
+                && nav.contained_in_ground_footprint(current.map, to, &pts[i + 1..])
+                && proof.captured_assets_current()
+                && corridor.assets_current()
+                && !stop()
+            {
+                return Some(proof);
+            }
+        }
+        None
+    }
+
     // Propose a connected approach only when the entire catalogued directional
     // contact sequence has a fresh strict replay. Local movement is still
     // submitted and reconciled one checked horizon at a time.
@@ -1181,8 +1315,7 @@ impl MovementController {
                         acceptable_range: 0.1,
                         ..request
                     };
-                    let Some(proof) =
-                        self.checked_ground_horizon(&raw, leg_request, stop, allow_step)
+                    let Some(proof) = self.checked_portal_leg(&raw, leg_request, stop, allow_step)
                     else {
                         continue;
                     };

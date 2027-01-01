@@ -873,6 +873,127 @@ impl LocalVisionFrame {
         candidates
     }
 
+    /// A loaded but unsupported far cell beside this raw corridor can justify
+    /// inspecting its continuation. This is deliberately only a search trigger:
+    /// sparse far samples do not observe continuous ground or body clearance.
+    pub fn far_support_gap_near_route(&self, points: &[Vec3]) -> bool {
+        points.iter().take(ROUTE_ASSESSMENT_WAYPOINTS).any(|point| {
+            let Some((row, column)) = self.fan_cell(*point, VISION_ROWS) else {
+                return false;
+            };
+            if row < NEAR_VISION_ROWS {
+                return false;
+            }
+            let mut adjacent = column.saturating_sub(1)..=(column + 1).min(VISION_FAR_COLUMNS - 1);
+            adjacent
+                .clone()
+                .any(|c| self.cells[row][c] == VisionCell::Blocked)
+                && adjacent.any(|c| {
+                    self.cells[row][c] == VisionCell::Clear
+                        && self.ground_heights[row][c].is_some_and(|z| {
+                            z.is_finite() && (z - point.z).abs() <= SAME_FLOOR_TOLERANCE
+                        })
+                })
+        })
+    }
+
+    /// Offer deeper support-only points when an exact checked continuation
+    /// has already failed. These are ordinary via candidates, not openings
+    /// verified for movement or evidence against another direction. Use the
+    /// same sampled fan, with paired near rays and independent far samples.
+    /// A near/far gap always needs the normal route planner and swept-body
+    /// proof. No new scan, ray, actor turn, or wider candidate limit.
+    pub fn far_continuation_candidates(&self, rejected_endpoint: Vec3) -> Vec<Vec3> {
+        if !matches!(
+            self.origin_support,
+            VisionOriginSupport::Navmesh | VisionOriginSupport::VerifiedContact
+        ) {
+            return Vec::new();
+        }
+        let dx = rejected_endpoint.x - self.origin.point.x;
+        let dy = rejected_endpoint.y - self.origin.point.y;
+        let distance = dx.hypot(dy);
+        if !distance.is_finite() || distance <= VISION_NEAR_RANGE_YARDS {
+            return Vec::new();
+        }
+        let Some(far_row) = VISION_FAR_RADII
+            .iter()
+            .position(|&radius| radius >= distance)
+        else {
+            return Vec::new();
+        };
+        let row = NEAR_VISION_ROWS + far_row;
+        let Some(points) = local_vision_points(self.origin, self.facing) else {
+            return Vec::new();
+        };
+        let supported = |column: usize| -> Option<f32> {
+            // Each far ray lies between two near rays. Require a checked
+            // adjacent-ray prefix and continuous advisory support on both
+            // before proposing a distinct distant contact. Neither the
+            // far steps nor the near/far gap have body clearance evidence.
+            let near = [column, column + 1];
+            if near.iter().any(|&c| {
+                self.confirmed_ray_depth(c) < OPENING_ROWS
+                    || (0..NEAR_VISION_ROWS).any(|r| {
+                        self.cells[r][c] != VisionCell::Clear
+                            || self.static_clearance[r][c] == StaticClearance::Blocked
+                            || !self.mesh_heights[r][c].is_some_and(f32::is_finite)
+                    })
+            }) {
+                return None;
+            }
+            let mut previous = (self.mesh_heights[NEAR_VISION_ROWS - 1][column]?
+                + self.mesh_heights[NEAR_VISION_ROWS - 1][column + 1]?)
+                / 2.;
+            for r in NEAR_VISION_ROWS..=row {
+                let height = self.ground_heights[r][column]?;
+                if self.cells[r][column] != VisionCell::Clear
+                    || !height.is_finite()
+                    || (height - previous).abs() > SAME_FLOOR_TOLERANCE
+                {
+                    return None;
+                }
+                previous = height;
+            }
+            // Use a nearby own-floor observation to avoid an isolated return
+            // on a different floor. This does not verify a passage between them.
+            let neighbor = [
+                column.checked_sub(1),
+                (column + 1 < VISION_FAR_COLUMNS).then_some(column + 1),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|c| {
+                self.cells[row][c] == VisionCell::Clear
+                    && self.ground_heights[row][c].is_some_and(|z| {
+                        z.is_finite() && (z - previous).abs() <= SAME_FLOOR_TOLERANCE
+                    })
+            });
+            neighbor.then_some(previous)
+        };
+        // Reserve the two inner bands and two wider bands of the existing
+        // symmetric far fan. Try the side away from this specific rejected
+        // approach first; the other side remains a legitimate proposal.
+        // Bands are samples, never scripted heading instructions.
+        let offset = (dy.atan2(dx) - self.facing + std::f32::consts::PI)
+            .rem_euclid(std::f32::consts::TAU)
+            - std::f32::consts::PI;
+        let mid = VISION_FAR_COLUMNS / 2;
+        let bands = if offset <= 0. {
+            [mid + 1, mid - 2, mid + 3, mid - 4]
+        } else {
+            [mid - 2, mid + 1, mid - 4, mid + 3]
+        };
+        bands
+            .into_iter()
+            .filter_map(|column| {
+                let height = supported(column)?;
+                let point = points[vision_probe_index(row, column)];
+                Some(Vec3::new(point[0], point[1], height))
+            })
+            .collect()
+    }
+
     /// Surveyed alternatives with the old chord preference kept as advisory
     /// metadata. Prefer forward Unknown openings, but retain away-facing Unknown.
     pub fn covered_route_opening_candidates(
@@ -1444,6 +1565,46 @@ mod tests {
 
     fn fan_index(row: usize, column: usize) -> usize {
         vision_probe_index(row, column)
+    }
+
+    #[test]
+    fn far_support_advice_does_not_authorize_or_blacklist_a_direction() {
+        let mut survey = frame(&vec![observe(Some(5.), true); VISION_PROBE_COUNT]);
+        for row in 0..OPENING_ROWS {
+            survey.static_clearance[row] = [StaticClearance::Clear; VISION_COLUMNS];
+        }
+        let o = survey.origin.point;
+        let point = |angle: f32, radius: f32| {
+            Vec3::new(
+                o.x + radius * angle.to_radians().cos(),
+                o.y + radius * angle.to_radians().sin(),
+                o.z,
+            )
+        };
+        let right = point(-25., 28.);
+        let left = point(25., 28.);
+        assert!(!survey.far_support_gap_near_route(&[o, right]));
+        assert_eq!(survey.far_continuation_candidates(right).len(), 4);
+        assert!(survey.far_continuation_candidates(right)[0].y > o.y);
+        assert!(survey.far_continuation_candidates(left)[0].y < o.y);
+        // A missing/unknown far return is not an adverse observation, but a
+        // loaded unsupported cell can trigger optional corridor inspection.
+        let row = NEAR_VISION_ROWS + 4;
+        survey.cells[row][6] = VisionCell::Unknown;
+        survey.ground_heights[row][6] = None;
+        assert!(!survey.far_support_gap_near_route(&[o, right]));
+        survey.cells[row][6] = VisionCell::Blocked;
+        assert!(survey.far_support_gap_near_route(&[o, right]));
+        assert!(!survey.verified_heading_blocked(-25_f32.to_radians()));
+        assert!(survey.far_continuation_candidates(right).iter().all(|p| {
+            let (r, c) = survey.fan_cell(*p, VISION_ROWS).unwrap();
+            survey.static_clearance[r][c] == StaticClearance::Unknown
+        }));
+        // No independent near body prefix, no deeper point.
+        survey
+            .static_clearance
+            .fill([StaticClearance::Unknown; VISION_COLUMNS]);
+        assert!(survey.far_continuation_candidates(right).is_empty());
     }
 
     #[test]
