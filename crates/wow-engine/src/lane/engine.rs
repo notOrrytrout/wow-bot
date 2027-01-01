@@ -5905,7 +5905,7 @@ impl LaneEngine {
                     self.clear_environmental_escape();
                     self.clear_debug_hold();
                     self.local_vision.clear();
-                    self.observed_vision_pose = None;
+                    self.retain_stationary_navigation_pose_on_control_change();
                     self.settled_separation_pose = None;
                     self.last_local_movement = None;
                     self.finish_pending_facing("cancelled", "control_changed");
@@ -21365,7 +21365,7 @@ impl LaneEngine {
                                             && !a.discarded_returning_tail
                                     })
                                     .and_then(|a| {
-                                        ground_candidate::inspect_unsupported_continuation(
+                                        ground_candidate::inspect_failed_far_continuation(
                                             &worker_controller,
                                             scope,
                                             &a.proof,
@@ -21380,7 +21380,7 @@ impl LaneEngine {
                                 if let Some(logger) = &diagnostics {
                                     logger.record(DiagnosticStream::Navigation, lane, "movement_far_continuation_inspected", serde_json::json!({
                                         "movement_id":movement_id,"origin":route_start,"destination":destination,
-                                        "failed_from":failed.from(),"failed_to":failed.to(),"scope":"exact_unsupported_terminal_not_bracketed_hole",
+                                        "failed_from":failed.from(),"failed_to":failed.to(),"scope":failed.scope_name(),
                                         "candidates":candidates,"movement_authority":false,
                                     }));
                                 }
@@ -72823,6 +72823,117 @@ mod tests {
         }
     }
 
+    async fn apply_recorded_attended_handoff(engine: &mut LaneEngine, start: WorldPosition) {
+        // Same live ownership structure: a denied owner, accepted client
+        // movement prediction, then a new owner announced denied and allowed.
+        // Timestamp values here preserve only ordering; they are not logged.
+        let denied_generation = engine.state.ownership.next();
+        let denied_epoch = engine.state.movement_epoch.next();
+        assert!(
+            Box::pin(engine.handle(LaneMessage::Ownership {
+                generation: denied_generation,
+                movement: denied_epoch,
+                bot_allowed: false,
+                world_transfer_held: false,
+            }))
+            .await
+        );
+        let client_time = engine
+            .state
+            .authoritative
+            .position
+            .client_time
+            .wrapping_add(1);
+        let prediction = local_prediction_message(
+            engine,
+            MovementProvenance::PlayerPrediction,
+            EntityId(1),
+            client_time,
+            ProtocolObservation::PlayerPosition {
+                position: start,
+                moving: false,
+                flags: 0,
+                client_time,
+            },
+        );
+        assert!(Box::pin(engine.handle(prediction)).await);
+        assert_eq!(
+            engine.state.authoritative.position.provenance,
+            MovementProvenance::PlayerPrediction
+        );
+        assert_eq!(engine.state.authoritative.position.player, Some(start));
+        assert!(
+            engine.observed_vision_pose.is_some(),
+            "actual accepted client observation"
+        );
+        assert_eq!(
+            engine.fresh_navigation_player_provenance(start),
+            Some(MovementProvenance::PlayerPrediction)
+        );
+
+        let generation = denied_generation.next();
+        let epoch = denied_epoch.next();
+        for allowed in [false, true] {
+            assert!(
+                Box::pin(engine.handle(LaneMessage::Ownership {
+                    generation,
+                    movement: epoch,
+                    bot_allowed: allowed,
+                    world_transfer_held: false,
+                }))
+                .await
+            );
+        }
+        assert_eq!(engine.state.authoritative.position.player, Some(start));
+        assert_eq!(engine.state.authoritative.position.client_time, client_time);
+        assert!(
+            engine.local_vision.latest().is_none(),
+            "no prior survey is reused"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires deployed extracted geometry; recorded attended Abbey approach using real handoff"]
+    async fn abbey_ordinary_scheduler_mcbride_from_recorded_attended_handoff() {
+        let start = WorldPosition {
+            map: 0,
+            point: Vec3::new(
+                f32::from_bits(0xc60bd7cd),
+                f32::from_bits(0xc3047e35),
+                f32::from_bits(0x42a70ff9),
+            ),
+            orientation: 0.,
+        };
+        let giver = WorldPosition {
+            map: 0,
+            point: Vec3::new(
+                f32::from_bits(0xc60b1a5c),
+                f32::from_bits(0xc3229b23),
+                f32::from_bits(0x42a40b6b),
+            ),
+            orientation: 2.04204,
+        };
+        let destination = WorldPosition {
+            map: 0,
+            point: Vec3::new(
+                f32::from_bits(0xc60b1dfe),
+                f32::from_bits(0xc320d2f1),
+                f32::from_bits(0x42a45d10),
+            ),
+            orientation: 0.,
+        };
+        drive_turn_in_case(
+            783,
+            start,
+            Some((destination, 0.6)),
+            giver,
+            true,
+            false,
+            TurnInFixturePath::PacedAttendedHandoff,
+        )
+        .await;
+    }
+
     #[tokio::test]
     #[ignore = "requires current generated Abbey catalog and verified extracted assets; observed manual start"]
     async fn abbey_ordinary_scheduler_mcbride_from_captured_manual_start() {
@@ -73053,6 +73164,7 @@ mod tests {
         Original,
         Paced,
         PacedContinuous,
+        PacedAttendedHandoff,
         PacedBudgetDiagnostic,
         PacedSeamDiagnostic,
         PacedSouthSeamDiagnostic,
@@ -73224,15 +73336,19 @@ mod tests {
             || generated_stage
             || matches!(fixture_path, TurnInFixturePath::PacedBudgetDiagnostic);
         let continuous = matches!(fixture_path, TurnInFixturePath::PacedContinuous);
+        let attended_handoff = matches!(fixture_path, TurnInFixturePath::PacedAttendedHandoff);
+
         let paced = crossing
             || paced_budget_diagnostic
             || continuous
+            || attended_handoff
             || matches!(fixture_path, TurnInFixturePath::Paced);
         let (stage_only, physical_screen, prior_stage) = match fixture_path {
             TurnInFixturePath::Original
             | TurnInFixturePath::ColdridgePass
             | TurnInFixturePath::Paced
             | TurnInFixturePath::PacedContinuous
+            | TurnInFixturePath::PacedAttendedHandoff
             | TurnInFixturePath::PacedBudgetDiagnostic
             | TurnInFixturePath::PacedSeamDiagnostic
             | TurnInFixturePath::PacedSouthSeamDiagnostic
@@ -73304,7 +73420,7 @@ mod tests {
         } else {
             fixture_giver
         };
-        if captured_destination.is_none() || crossing {
+        if captured_destination.is_none() || crossing || attended_handoff {
             engine.state.authoritative.quests.active.clear();
             engine.state.authoritative.quests.active.insert(
                 quest,
@@ -73475,6 +73591,14 @@ mod tests {
             engine = engine.with_diagnostics(logger.clone());
         }
 
+        if attended_handoff {
+            engine.runtime_tuning.movement.path_straightness = 0.7;
+            Box::pin(apply_recorded_attended_handoff(&mut engine, start)).await;
+            assert_eq!(
+                engine.fresh_navigation_player_provenance(start),
+                Some(MovementProvenance::PlayerPrediction)
+            );
+        }
         let resume = (!abbey_descent).then(|| command.clone());
         let work = if abbey_descent {
             engine.set_work(QuestWorkKey::TravelToObjective {
@@ -73680,6 +73804,12 @@ mod tests {
                             "route {revision:?} step {steps} at {:?} {:?}",
                             current.point,
                             start_time.elapsed()
+                        );
+                    }
+                    if attended_handoff && steps == 0 {
+                        assert!(
+                            point.y > current.point.y,
+                            "recorded attended first departure repeated the failed rightward corridor"
                         );
                     }
                     let distance = point.distance(current.point);

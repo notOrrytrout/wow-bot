@@ -982,20 +982,68 @@ fn extend_existing_candidate_with_end(
     next.map(|leg| (*leg, unsupported))
 }
 
-/// Inspect the original already checked corridor only in the caller's
-/// optional budget. Preserve the exact failed sweep, not a blocked direction,
-/// unsupported polygon, or hypothetical progress in actual movement history.
-pub(super) fn inspect_unsupported_continuation(
+/// A specific completed failure at the end of a checked incumbent. Static
+/// obstruction already has an exact typed negative. Unbracketed support loss
+/// remains separate advisory evidence, never a new general negative class.
+pub(super) enum FarContinuationFailure {
+    Unsupported(Box<wow_navigation::GroundUnsupportedEnd>),
+    StaticBlocked(wow_navigation::GroundKnownNegativeKey),
+}
+
+impl FarContinuationFailure {
+    pub(super) fn from(&self) -> wow_domain::WorldPosition {
+        match self {
+            Self::Unsupported(end) => end.from(),
+            Self::StaticBlocked(key) => key.from,
+        }
+    }
+
+    pub(super) fn to(&self) -> wow_domain::Vec3 {
+        match self {
+            Self::Unsupported(end) => end.to(),
+            Self::StaticBlocked(key) => key.to,
+        }
+    }
+
+    pub(super) fn scope_name(&self) -> &'static str {
+        match self {
+            Self::Unsupported(_) => "exact_unsupported_terminal_not_bracketed_hole",
+            Self::StaticBlocked(_) => "exact_static_blocked_terminal",
+        }
+    }
+
+    fn revalidate(
+        &self,
+        controller: &wow_navigation::MovementController,
+        request: GroundStaticJoinRequest,
+        chain: &CheckedGroundHorizon,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> bool {
+        match self {
+            Self::Unsupported(end) => controller.revalidate_unsupported_end(request, end, stop),
+            Self::StaticBlocked(key) => {
+                let mut checked = chain.clone();
+                let expected = GroundObservedContinuation::KnownNegative(*key);
+                controller.revalidate_candidate_continuation(request, &mut checked, expected, stop)
+                    && controller.candidate_continuation_assets_current(request, &checked, expected)
+            }
+        }
+    }
+}
+
+/// Inspect the checked incumbent only in the existing optional work budget.
+/// A failure is retained only for the exact current checked terminal, not a
+/// whole direction, polygon or hypothetical actual movement history.
+pub(super) fn inspect_failed_far_continuation(
     controller: &wow_navigation::MovementController,
     scope: CandidateScope,
     first: &CheckedGroundHorizon,
     history: &Trail,
     risk: &GroundRouteRisk,
     stop: &(dyn Fn() -> bool + Sync),
-) -> Option<(CheckedGroundHorizon, wow_navigation::GroundUnsupportedEnd)> {
+) -> Option<(CheckedGroundHorizon, FarContinuationFailure)> {
     let (chain, end) =
         extend_existing_candidate_with_end(controller, scope, first, history, risk, stop, true)?;
-    let end = end?;
     let evidence = CandidateEvidence::observe(
         scope,
         CandidateSource::Ordinary,
@@ -1004,15 +1052,27 @@ pub(super) fn inspect_unsupported_continuation(
         history,
         risk,
     );
+    let failed = match evidence.observation.continuation {
+        GroundObservedContinuation::KnownNegative(key)
+            if key.kind == GroundKnownNegativeKind::StaticBlocked
+                && controller.candidate_continuation_assets_current(
+                    scope.request,
+                    &chain,
+                    GroundObservedContinuation::KnownNegative(key),
+                ) =>
+        {
+            FarContinuationFailure::StaticBlocked(key)
+        }
+        GroundObservedContinuation::Arrived | GroundObservedContinuation::KnownNegative(_) => {
+            return None;
+        }
+        _ => FarContinuationFailure::Unsupported(Box::new(end?)),
+    };
     (evidence.admits_ordinary_incumbent()
-        && evidence.observation.endpoint == Some(end.from())
-        && !matches!(
-            evidence.observation.continuation,
-            GroundObservedContinuation::Arrived
-        )
+        && evidence.observation.endpoint == Some(failed.from())
         && checked_chain_assets_current(&chain)
         && !stop())
-    .then_some((chain, end))
+    .then_some((chain, failed))
 }
 
 type CheckedContact = (
@@ -1081,7 +1141,7 @@ fn checked_chain_points(first: &CheckedGroundHorizon) -> Option<Vec<CheckedConta
 pub(super) struct FarContinuationComparison<'a> {
     pub scope: CandidateScope,
     pub incumbent: &'a CheckedGroundHorizon,
-    pub failed: &'a wow_navigation::GroundUnsupportedEnd,
+    pub failed: &'a FarContinuationFailure,
     pub via: wow_domain::Vec3,
 }
 
@@ -1135,7 +1195,7 @@ pub(super) fn prove_distinct_far_continuation(
     // checked successor—not a longer or shorter raw graph cost—is required.
     // An alternate can be shorter; do not reward extra travel.
     if !reached_distinct_contact(&old_points, &points, via, surface, request.maximum_step)
-        || !controller.revalidate_unsupported_end(request, end, stop)
+        || !end.revalidate(controller, request, old, stop)
         || !controller.rebase_checked_ground_horizon(&mut chain, request.current)
         || !checked_chain_assets_current(&chain)
         || stop()

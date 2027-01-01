@@ -153,12 +153,30 @@ impl LaneEngine {
         } else {
             MovementProvenance::Unknown
         };
+        // The first accepted real-client write after a control fence may
+        // establish a different client clock. Reuse its already accepted
+        // envelope and current reducer state, not a second timestamp gate
+        // against the former server clock. This is still client prediction.
+        let accepted_player_write = provenance == MovementProvenance::PlayerPrediction
+            && self.last_local_movement
+                == Some((
+                    player,
+                    self.state.ownership,
+                    self.state.movement_epoch,
+                    client_time,
+                ))
+            && self.state.authoritative.position.player == Some(position)
+            && self.state.authoritative.position.client_time == client_time;
         if self.observed_vision_pose.is_none_or(|previous| {
             previous.player != player
                 || (server_pose && previous.position != position)
                 || (server_pose
                     && previous.client_time == client_time
                     && previous.provenance != MovementProvenance::Server)
+                || (accepted_player_write
+                    && (previous.position != position
+                        || previous.client_time != client_time
+                        || previous.provenance != provenance))
                 || player_client_time_is_newer(client_time, previous.client_time)
         }) {
             self.observed_vision_pose = Some(ObservedVisionPose {
@@ -188,6 +206,38 @@ impl LaneEngine {
     fn fresh_navigation_player_pose(&self, player: WorldPosition) -> Option<ObservedVisionPose> {
         self.matching_navigation_player_pose(player)
             .filter(|pose| pose.provenance != MovementProvenance::Unknown)
+    }
+
+    /// Control authority and accepted physical observations have different lives.
+    /// Keep only a stationary, exact current server or real-client observation
+    /// when control changes. A survey is always acquired under the new owner;
+    /// no former survey, route, stop receipt or action authority is retained.
+    pub(super) fn retain_stationary_navigation_pose_on_control_change(&mut self) {
+        let state = &self.state.authoritative;
+        let retained = state.position.player.and_then(|player| {
+            if self.world_transfer_held
+                || state.session.awaiting_world_entry
+                || !state.session.in_world
+                || state.control.mover.is_some()
+                || state.transport.attached == Some(true)
+                || state.position.moving
+                || wow_state::position::has_movement_flags(state.position.flags)
+                || LocomotionMode::from_server_flags(false, state.position.flags)
+                    != LocomotionMode::Ground
+                || !player.point.is_finite()
+                || !player.orientation.is_finite()
+            {
+                return None;
+            }
+            self.matching_navigation_player_pose(player).filter(|pose| {
+                pose.provenance == state.position.provenance
+                    && matches!(
+                        pose.provenance,
+                        MovementProvenance::Server | MovementProvenance::PlayerPrediction
+                    )
+            })
+        });
+        self.observed_vision_pose = retained;
     }
 
     /// Record only an existing, exact, settled owned stop. Do not refresh
@@ -2458,6 +2508,175 @@ mod tests {
                 .fresh_vision_route_frame(engine.pending_movement.as_ref().unwrap(), player)
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn first_accepted_player_clock_reset_updates_vision_without_replay_refresh() {
+        let (mut engine, _, player, _, _) = fixture();
+        engine.state.authoritative.group.lifecycle = wow_state::group::GroupLifecycle::Solo;
+        engine.state.authoritative.quests.journal_authoritative = true;
+        engine
+            .state
+            .authoritative
+            .quests
+            .active
+            .insert(1, Default::default());
+        engine.pending_movement.as_mut().unwrap().runtime.route = None;
+        engine.last_local_movement = None;
+        let position = WorldPosition {
+            point: Vec3::new(0.25, 0., 0.),
+            ..player
+        };
+        let client_time = 99;
+        let prediction = LocalMovementPrediction {
+            source: MovementProvenance::PlayerPrediction,
+            owner: engine.state.ownership,
+            epoch: engine.state.movement_epoch,
+            mover: EntityId(1),
+            client_time,
+            observation: ProtocolObservation::PlayerPosition {
+                position,
+                moving: false,
+                flags: 0,
+                client_time,
+            },
+        };
+        assert!(
+            Box::pin(engine.handle(LaneMessage::Observation(
+                ProtocolObservation::MovementPrediction(Box::new(prediction))
+            )))
+            .await
+        );
+        assert_eq!(engine.state.authoritative.position.player, Some(position));
+        assert_eq!(
+            engine.state.authoritative.position.provenance,
+            MovementProvenance::PlayerPrediction
+        );
+        assert_eq!(engine.state.authoritative.position.client_time, client_time);
+        let observed = engine.observed_vision_pose.unwrap();
+        assert_eq!(observed.client_time, client_time);
+        assert_eq!(observed.position, position);
+        assert_eq!(observed.provenance, MovementProvenance::PlayerPrediction);
+        assert_eq!(
+            engine.fresh_navigation_player_provenance(position),
+            Some(MovementProvenance::PlayerPrediction)
+        );
+        for replay_time in [client_time, client_time - 1] {
+            let replay = LocalMovementPrediction {
+                source: MovementProvenance::PlayerPrediction,
+                owner: engine.state.ownership,
+                epoch: engine.state.movement_epoch,
+                mover: EntityId(1),
+                client_time: replay_time,
+                observation: ProtocolObservation::PlayerPosition {
+                    position: WorldPosition {
+                        point: Vec3::new(1., 0., 0.),
+                        ..position
+                    },
+                    moving: false,
+                    flags: 0,
+                    client_time: replay_time,
+                },
+            };
+            assert!(
+                Box::pin(engine.handle(LaneMessage::Observation(
+                    ProtocolObservation::MovementPrediction(Box::new(replay))
+                )))
+                .await
+            );
+            assert_eq!(engine.state.authoritative.position.player, Some(position));
+            assert_eq!(
+                engine.observed_vision_pose.unwrap().observed_at,
+                observed.observed_at
+            );
+            assert_eq!(
+                engine.observed_vision_pose.unwrap().client_time,
+                client_time
+            );
+        }
+    }
+
+    #[test]
+    fn control_change_retains_only_exact_stationary_physical_pose() {
+        for source in [
+            MovementProvenance::Server,
+            MovementProvenance::PlayerPrediction,
+        ] {
+            let (mut engine, _, player, _, _) = fixture();
+            engine.state.authoritative.position.provenance = source;
+            engine.observed_vision_pose.as_mut().unwrap().provenance = source;
+            let before = engine.observed_vision_pose.unwrap();
+            engine.retain_stationary_navigation_pose_on_control_change();
+            let after = engine.observed_vision_pose.unwrap();
+            assert_eq!(after.position, player);
+            assert_eq!(after.client_time, before.client_time);
+            assert_eq!(
+                after.observed_at, before.observed_at,
+                "no fabricated fresh observation"
+            );
+            assert_eq!(after.provenance, source);
+        }
+        for invalid in [
+            "missing",
+            "clock",
+            "map",
+            "heading",
+            "mover",
+            "transport",
+            "moving",
+            "flags",
+            "transfer",
+            "waiting_entry",
+            "outside_world",
+            "source_mismatch",
+            "bot_prediction",
+            "proxy_prediction",
+            "unknown",
+        ] {
+            let (mut engine, _, player, _, _) = fixture();
+            match invalid {
+                "missing" => engine.observed_vision_pose = None,
+                "clock" => engine.state.authoritative.position.client_time += 1,
+                "map" => {
+                    engine.state.authoritative.position.player = Some(WorldPosition {
+                        map: player.map + 1,
+                        ..player
+                    })
+                }
+                "heading" => {
+                    engine.state.authoritative.position.player = Some(WorldPosition {
+                        orientation: 1.,
+                        ..player
+                    })
+                }
+                "mover" => engine.state.authoritative.control.mover = Some(EntityId(2)),
+                "transport" => engine.state.authoritative.transport.attached = Some(true),
+                "moving" => engine.state.authoritative.position.moving = true,
+                "flags" => engine.state.authoritative.position.flags = 1,
+                "transfer" => engine.world_transfer_held = true,
+                "waiting_entry" => engine.state.authoritative.session.awaiting_world_entry = true,
+                "outside_world" => engine.state.authoritative.session.in_world = false,
+                "source_mismatch" => {
+                    engine.state.authoritative.position.provenance =
+                        MovementProvenance::PlayerPrediction
+                }
+                "bot_prediction" | "proxy_prediction" | "unknown" => {
+                    let source = match invalid {
+                        "bot_prediction" => MovementProvenance::BotPrediction,
+                        "proxy_prediction" => MovementProvenance::ProxyPrediction,
+                        _ => MovementProvenance::Unknown,
+                    };
+                    engine.state.authoritative.position.provenance = source;
+                    engine.observed_vision_pose.as_mut().unwrap().provenance = source;
+                }
+                _ => unreachable!(),
+            }
+            engine.retain_stationary_navigation_pose_on_control_change();
+            assert!(
+                engine.observed_vision_pose.is_none(),
+                "invalid retained pose: {invalid}"
+            );
+        }
     }
 
     #[test]
