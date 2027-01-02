@@ -7,7 +7,7 @@ for retained evidence commands.
 
 Manual same-timestamp landing handling is a narrow exception for an exact
 later-written player FallLand receipt within the current bridge and
-ownership scope. The private worker protocol is version 16. The receipt
+ownership scope. The private worker protocol is version 17. The receipt
 is a player prediction, not an authoritative server landing; all ordinary
 movement timestamps and server-correction fences retain their previous
 checks. See [manual control during a route](MOVEMENT_QUALITY.md#manual-control-during-a-route).

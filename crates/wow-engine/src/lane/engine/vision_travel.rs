@@ -467,12 +467,21 @@ impl LaneEngine {
             return Err(VisionContextUnavailable::StalePose);
         }
         let pose = observed;
-        let (facing, route_revision) = self
+        let (mut facing, route_revision) = self
             .movement_controller
             .as_ref()
             .ok_or(VisionContextUnavailable::NoController)?
             .local_vision_context_for_survey(player, movement.route_target(), independent)
             .ok_or(VisionContextUnavailable::NoHeading)?;
+        if independent
+            && let Some(review) = movement.initial_turn_review.as_deref()
+            && review.current(self, movement, player)
+            && let Some(written) = review.written
+        {
+            // Exact post-write heading is advisory only; the origin and its
+            // accepted physical provenance/timestamp are unchanged.
+            facing = written;
+        }
         Ok(VisionContext {
             owner: VisionOwner::new(
                 movement.runtime.id,

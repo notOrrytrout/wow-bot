@@ -74,6 +74,9 @@ impl LaneEngine {
         if life != PlayerLifeStatus::Alive {
             return None;
         }
+        if environmental_update && self.direct_fire_escape_pending() {
+            return Some(BackgroundWake::Environment);
+        }
         if environmental_update
             && voluntary_foreground
             && state.control.mover.is_none()

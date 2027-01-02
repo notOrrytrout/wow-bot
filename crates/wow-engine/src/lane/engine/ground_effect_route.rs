@@ -132,7 +132,7 @@ impl LaneEngine {
         GroundRouteRisk {
             effects: self.ground_effects_for_movement(locomotion),
             escaping: movement.purpose == MovementPurpose::Escape,
-            environmental_escape: self.owns_environmental_escape(movement),
+            environmental_escape: self.owns_mapped_environmental_escape(movement),
         }
     }
 

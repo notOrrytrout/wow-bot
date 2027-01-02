@@ -77,6 +77,7 @@ pub enum LootOwnership {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ProtocolObservation {
     ProjectionPerformance(Box<crate::diagnostic_performance::ProjectionPerformance>),
+    EnvironmentalDamage(crate::environmental_damage::EnvironmentalDamage),
     SocialChat {
         sender: EntityId,
         character_name: String,

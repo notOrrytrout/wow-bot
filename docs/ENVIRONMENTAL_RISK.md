@@ -1,6 +1,6 @@
 # Shared environmental risk inputs
 
-The existing encounter and movement recovery policies consume three additional
+The existing encounter and movement recovery policies consume four additional
 inputs; there is no second combat or movement controller.
 
 - **Creature rank.** The compact sorted interval table is generated from the
@@ -28,9 +28,17 @@ inputs; there is no second combat or movement controller.
   custom spell behaviors are not inferred. A still-visible observation older
   than the 30-second decision-age limit is uncertain, not proof of clearance.
 
+- **Environmental damage.** The server environmental-damage log (opcode
+  `0x1FC`) uses an exact 21-byte frame: full victim GUID, damage type,
+  damage amount, absorbed amount, and resisted amount. The observation
+  must match the current player and world. The server provides the damage
+  amount after its absorb/resist calculation. This event does not change
+  the authoritative health value or identify the center, radius, or extent
+  of a hazard.
+
 ## Route and survival behavior
 
-Confirmed exposure preempts optional work even if no creature is attacking.
+Confirmed mapped exposure preempts optional work even if no creature is attacking.
 The existing escape machinery proposes bounded grounded candidates; each
 candidate must move out of the observed area, avoid other known dangerous
 areas and pass the existing route, floor, ownership and step checks.
@@ -47,6 +55,19 @@ replaced. World, ownership and mission fences revoke old episode ownership.
 Unknown unrelated effects do not invent a
 threat. Moving decks, arbitrary vehicle movement, and missing collision
 geometry are not treated as verified escape surfaces.
+
+A new harmful type-5 fire event without a mapped area requests a short
+departure through the existing checked escape planner. The planner can test
+the smallest existing escape ring (16 directions, eight-yard candidate
+distance). This distance is not a fire radius. It uses current observed
+hostile-route risk and the same grounded, collision, ownership, stop-receipt,
+and movement checks. A mapped area takes precedence if it becomes confirmed.
+A repeated fire log does not restart an active departure. If a checked route
+is unavailable or the departure ends, the attempt releases its work. New
+harmful evidence can request another attempt. Neither a completed departure
+nor the absence of another log proves that the fire is clear. Other
+environmental damage types, zero-damage logs, and decorative objects without
+harm evidence do not request this fire departure.
 
 Code regressions cover rank lookup integrity, neutral and bounded pressure,
 confirmed optional-pull gating and direct defense, observation freshness,

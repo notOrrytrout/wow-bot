@@ -984,13 +984,25 @@ impl LocalVisionFrame {
         } else {
             [mid - 2, mid + 1, mid - 4, mid + 3]
         };
+        // The failed bearing can lie near an edge of the current survey.
+        // Fill vacant slots from that measured part of the fan, keeping both
+        // the original order and the same per-ray evidence requirements.
+        let mut other = (0..VISION_FAR_COLUMNS)
+            .filter(|c| !bands.contains(c))
+            .collect::<Vec<_>>();
+        other.sort_by(|&a, &b| {
+            let gap = |col| (angle_offset(row, col) - offset).abs();
+            gap(a).total_cmp(&gap(b))
+        });
         bands
             .into_iter()
+            .chain(other)
             .filter_map(|column| {
                 let height = supported(column)?;
                 let point = points[vision_probe_index(row, column)];
                 Some(Vec3::new(point[0], point[1], height))
             })
+            .take(4)
             .collect()
     }
 

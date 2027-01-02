@@ -48,6 +48,10 @@ pub struct AuthoritativeState {
     /// during ongoing combat. Not evidence of a damage packet.
     #[serde(default)]
     pub observed_pvp_pressure: std::collections::BTreeSet<EntityId>,
+    /// Latest exact server combat-log event in this character/world scope.
+    /// Do not use this historical observation as current hazard geometry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_environmental_damage: Option<crate::environmental_damage::EnvironmentalDamage>,
 }
 
 impl AuthoritativeState {

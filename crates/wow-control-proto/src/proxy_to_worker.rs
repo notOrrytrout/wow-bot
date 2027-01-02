@@ -243,6 +243,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn environmental_damage_wire_roundtrip_preserves_server_event() {
+        use wow_state::environmental_damage::{EnvironmentalDamage, EnvironmentalDamageKind};
+        let damage = EnvironmentalDamage {
+            victim: EntityId(42),
+            kind: EnvironmentalDamageKind::Fire,
+            amount: 12,
+            absorbed: 2,
+            resisted: 3,
+            map: 1,
+            observed_at_ms: 101,
+        };
+        let wire = ProxyToWorker::observation(ProtocolObservation::EnvironmentalDamage(damage));
+        let json = serde_json::to_string(&wire).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<ProxyToWorker>(&json).unwrap(),
+            ProxyToWorker::Observation(value)
+                if matches!(*value, ProtocolObservation::EnvironmentalDamage(received) if received == damage)
+        ));
+        assert_eq!(crate::WORKER_PROTOCOL_VERSION, 17);
+    }
+
+    #[test]
     fn trainer_admission_wire_roundtrip_preserves_exact_phase_and_scope() {
         let key = TrainerAdmissionKey {
             account: AccountId(1),
@@ -377,7 +399,7 @@ mod tests {
             matches!(serde_json::from_str::<ProxyToWorker>(&json).unwrap(), ProxyToWorker::Observation(value)
             if matches!(*value, ProtocolObservation::LootReleasedWithoutWindow { target: wow_domain::EntityId(42), action: wow_domain::ActionId(91) }))
         );
-        assert_eq!(crate::WORKER_PROTOCOL_VERSION, 16);
+        assert_eq!(crate::WORKER_PROTOCOL_VERSION, 17);
     }
 
     #[test]
@@ -412,7 +434,7 @@ mod tests {
             matches!(serde_json::from_str::<ProxyToWorker>(&json).unwrap(), ProxyToWorker::LootPhysicalState(value) if value == state)
         );
         assert!(state.lease.unwrap().blocks_taxi());
-        assert_eq!(crate::WORKER_PROTOCOL_VERSION, 16);
+        assert_eq!(crate::WORKER_PROTOCOL_VERSION, 17);
     }
 
     #[test]
@@ -449,7 +471,7 @@ mod tests {
             matches!(serde_json::from_str::<ProxyToWorker>(&json).unwrap(),
             ProxyToWorker::ActionResult {action:ActionId(8),result:ActionTransportResult::Accepted,loot_admission:Some(value)} if value==binding)
         );
-        assert_eq!(crate::WORKER_PROTOCOL_VERSION, 16);
+        assert_eq!(crate::WORKER_PROTOCOL_VERSION, 17);
     }
 
     #[test]
@@ -497,7 +519,7 @@ mod tests {
                 matches!(serde_json::from_str::<ProxyToWorker>(&json).unwrap(),ProxyToWorker::LootSemantic(value) if value==event)
             );
         }
-        assert_eq!(crate::WORKER_PROTOCOL_VERSION, 16);
+        assert_eq!(crate::WORKER_PROTOCOL_VERSION, 17);
     }
 
     #[test]

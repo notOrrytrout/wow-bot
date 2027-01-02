@@ -1349,6 +1349,46 @@ impl LaneEngine {
             && !self.queued_corpse_ready(queued, now)
     }
 
+    pub(super) fn selected_pending_loot_approach(&self, snapshot: &Snapshot, now: Instant) -> bool {
+        let Some(route) = self.selected_pending_owned_approach() else {
+            return false;
+        };
+        let Some(GameplayCommand::Loot(target)) = route.resume.as_ref() else {
+            return false;
+        };
+        if !self.state.mission.permissions.contains(PermissionSet::LOOT)
+            || !self.global_corpse_safety_allowed(snapshot)
+            || self.player_combat_flag()
+            || self.own_active_cast(Millis::wall_clock_now().0)
+            || self.corpse_storage_blocked()
+            || !route.destination_map_known
+            || self
+                .active_mover_position()
+                .is_none_or(|player| player.map != route.destination.map)
+        {
+            return false;
+        }
+        match route.resume_pending.as_ref() {
+            Some(PendingQuestAction::CorpseLoot {
+                target: pending, ..
+            }) if pending == target => {
+                self.ready_post_combat_corpse(now, Some(*target)) == Some(*target)
+            }
+            Some(PendingQuestAction::Loot {
+                target: pending, ..
+            }) if pending == target => {
+                !self.collection_work_no_longer_needed(&route.work.key)
+                    && snapshot.state.entities.0.get(target).is_some_and(|entity| {
+                        wow_policy::economy::loot::can_attempt_observed_loot(entity)
+                            && entity
+                                .position
+                                .is_some_and(|position| position.map == route.destination.map)
+                    })
+            }
+            _ => false,
+        }
+    }
+
     fn global_corpse_safety_allowed(&self, snapshot: &Snapshot) -> bool {
         let state = &snapshot.state;
         !self.player_is_dead()

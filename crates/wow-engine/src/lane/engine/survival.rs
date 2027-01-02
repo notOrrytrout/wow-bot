@@ -4,6 +4,7 @@ use wow_policy::combat::survival::{Encounter, assess, escape_route_is_safe, ring
 use wow_policy::risk::ground_effects::{
     GroundEffectRisk, GroundEffectSource, GroundEffects, observed_hostile_ground_effects,
 };
+use wow_state::environmental_damage::{EnvironmentalDamage, EnvironmentalDamageKind};
 
 // The policy generates at most three 16-direction rings per attempt.
 const MAX_ESCAPE_FAILURES: usize = 48;
@@ -963,6 +964,7 @@ impl LaneEngine {
             )
         });
         self.route_job = Some(RoutePlanJob {
+            post_turn: false,
             token: crate::movement::ReplanToken {
                 movement: scope.movement,
                 epoch: movement.runtime.epoch,
@@ -1181,11 +1183,43 @@ struct EnvironmentalEscape {
     // replacement cannot inherit a confirmed environmental episode.
     sources: Vec<GroundEffectSource>,
     movement: Option<MovementId>,
+    // A direct fire log supplies damage, not an area, center or radius.
+    // The episode has one bounded departure attempt, not a persistent hazard.
+    direct_fire: Option<DirectFireEscape>,
+}
+
+#[derive(Clone, Copy)]
+struct DirectFireEscape {
+    damage: EnvironmentalDamage,
+    world_entry: StateRevision,
+    stamp: ValidityStamp,
+}
+
+impl DirectFireEscape {
+    fn matches(self, state: &crate::lane::state::LaneState) -> bool {
+        let session = &state.authoritative.session;
+        let current = state.stamp();
+        session.in_world
+            && !session.awaiting_world_entry
+            && session.character_guid == Some(self.damage.victim.0)
+            && session.world_entry_revision == Some(self.world_entry)
+            && state
+                .authoritative
+                .position
+                .player
+                .is_some_and(|p| p.map == self.damage.map)
+            && current
+                == ValidityStamp {
+                    state: current.state,
+                    movement: current.movement,
+                    ..self.stamp
+                }
+    }
 }
 
 impl EnvironmentalEscape {
     fn confirmed(&self) -> bool {
-        !self.sources.is_empty()
+        !self.sources.is_empty() || self.direct_fire.is_some()
     }
 
     fn observe(&mut self, effects: &GroundEffects, position: Option<WorldPosition>) {
@@ -1957,6 +1991,58 @@ impl LaneEngine {
             && self.safety.environmental_escape.movement == Some(movement.runtime.id)
     }
 
+    /// Only an observed area grants the mapped environmental route policy.
+    /// A damage-only attempt uses the ordinary checked escape policy.
+    pub(super) fn owns_mapped_environmental_escape(&self, movement: &PendingMovement) -> bool {
+        self.owns_environmental_escape(movement)
+            && self.safety.environmental_escape.direct_fire.is_none()
+    }
+
+    /// Accept a new reduced server event, not a historical snapshot. A
+    /// repeated damage packet never cancels its own ongoing departure.
+    pub(super) fn observe_environmental_damage(&mut self) -> bool {
+        let state = &self.state.authoritative;
+        let Some(damage) = state.last_environmental_damage else {
+            return false;
+        };
+        self.diagnostic(
+            DiagnosticStream::Transition,
+            "environmental_damage_observed",
+            json!({"damage": damage, "position": state.position.player,
+                "position_provenance": state.position.provenance}),
+        );
+        if damage.kind != EnvironmentalDamageKind::Fire
+            || damage.amount == 0
+            || self.safety.environmental_escape.confirmed()
+            || !self.state.runnable()
+            || self.state.activation != ActivationStage::Act
+            || self.world_transfer_held
+            || self.player_life_status() != PlayerLifeStatus::Alive
+        {
+            return false;
+        }
+        let Some(world_entry) = state.session.world_entry_revision else {
+            return false;
+        };
+        let attempt = DirectFireEscape {
+            damage,
+            world_entry,
+            stamp: self.state.stamp(),
+        };
+        if !attempt.matches(&self.state) {
+            return false;
+        }
+        self.safety.environmental_escape.direct_fire = Some(attempt);
+        true
+    }
+
+    pub(super) fn direct_fire_escape_pending(&self) -> bool {
+        self.safety
+            .environmental_escape
+            .direct_fire
+            .is_some_and(|attempt| attempt.matches(&self.state))
+    }
+
     /// Ownership, mission, permission and world fences revoke this episode
     /// without a movement command. An unrelated route (including ordinary
     /// combat escape) is never discarded simply because an old tag exists.
@@ -2078,6 +2164,155 @@ impl LaneEngine {
         }
     }
 
+    fn publish_environmental_encounter(&mut self, encounter: Encounter, now: Instant) {
+        self.safety.encounter = encounter;
+        self.safety.mode = "environmental_escape";
+        self.safety.last_assessed = Some(now);
+        let event = (
+            self.safety.mode,
+            self.safety.encounter.attackers.first().map(|a| a.id),
+            self.safety.encounter.player,
+            self.safety.encounter.companions,
+        );
+        if self.safety.last_event != Some(event) {
+            self.safety.last_event = Some(event);
+            self.diagnostic(
+                DiagnosticStream::Transition,
+                "combat_survival_decision",
+                self.safety.status(),
+            );
+        }
+    }
+
+    /// An environmental log has no source geometry. Try one short, bounded
+    /// departure through the same route planner used for combat escape. A
+    /// successful movement receipt does not establish the fire is gone.
+    /// Without a verified route, yield rather than waiting on invented area
+    /// evidence. Only a NEW harmful fire event can start another attempt.
+    async fn tick_direct_fire_escape(
+        &mut self,
+        snapshot: &Snapshot,
+        effects: &GroundEffects,
+        ground_control: bool,
+    ) -> Option<bool> {
+        if !self.direct_fire_escape_pending()
+            || self.player_life_status() != PlayerLifeStatus::Alive
+            || !self.state.runnable()
+            || self.state.activation != ActivationStage::Act
+            || self.world_transfer_held
+        {
+            self.clear_environmental_escape();
+            return None;
+        }
+        if !ground_control
+            || !self.state.mission.permissions.contains(PermissionSet::MOVE)
+            || self
+                .movement_controller
+                .as_ref()
+                .is_none_or(|c| !c.has_navigation_data())
+        {
+            // Do not retire an unrelated route or issue a stop for a mover
+            // over which the bot lacks grounded control.
+            if self
+                .pending_movement
+                .as_ref()
+                .is_some_and(|m| self.owns_environmental_escape(m))
+            {
+                let running = self
+                    .relinquish_environmental_movement(
+                        ground_control,
+                        "environmental fire departure lost ground control",
+                    )
+                    .await;
+                self.clear_environmental_escape();
+                return (!running).then_some(false);
+            }
+            self.clear_environmental_escape();
+            return None;
+        }
+        let route_owned = self
+            .pending_movement
+            .as_ref()
+            .is_some_and(|m| self.owns_environmental_escape(m));
+        if self.safety.environmental_escape.movement.is_some() && !route_owned {
+            // An ended or exhausted route is not proof of a cleared area.
+            self.clear_environmental_escape();
+            return None;
+        }
+        let now = Instant::now();
+        let position = snapshot.state.position.player?;
+        let protected = self.safety.refresh_post_death_protection(snapshot);
+        let owner = confirmed_death_risk_owner(&snapshot.state);
+        let mut encounter = assess(
+            snapshot,
+            |entry, position| self.safety.death_risks.matches(owner, entry, position, now),
+            protected,
+        );
+        encounter.decision = "flee";
+        encounter.reason = "environmental_fire_damage";
+        if route_owned {
+            // Refresh hostile-route evidence even if the damage-only escape
+            // is already underway; a newly observed threat can invalidate
+            // a previously admitted continuation without replacing the lease.
+            encounter
+                .escape_routes
+                .clone_from(&self.safety.encounter.escape_routes);
+            self.publish_environmental_encounter(encounter, now);
+            self.protect_moving_escape(snapshot).await;
+            return Some(true);
+        }
+        // Eight yards is the existing smallest departure ring, NOT an
+        // estimate of the size or location of a fire. All candidates retain
+        // the normal grounded route, step and receipt validation.
+        let candidates = ring(position.point, 8.)
+            .filter(|&point| {
+                effects.allows_ground_route(position, &[point], true)
+                    && escape_route_is_safe(position.point, &[point], &encounter.escape_danger)
+                    && !self
+                        .safety
+                        .escape_failures
+                        .blocked(WorldPosition { point, ..position }, now)
+            })
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            self.clear_environmental_escape();
+            self.waiting("no candidate for a checked environmental fire departure".into());
+            return None;
+        }
+        encounter.escape_routes.clone_from(&candidates);
+        self.publish_environmental_encounter(encounter, now);
+        self.refresh_owned_stop();
+        if self.pending_owned_stop.is_some() {
+            // The existing physical stop fence requires exact receipt
+            // evidence. Compatible work may continue if it is unresolved.
+            // Do not repeatedly retire new local work or re-arm the stop.
+            return self.service_owned_stop().await;
+        }
+        self.preempt_work_for_environmental_escape(now).await;
+        if self.pending_movement.is_some()
+            && !self
+                .relinquish_environmental_movement(
+                    ground_control,
+                    "environmental fire damage took control",
+                )
+                .await
+        {
+            return Some(false);
+        }
+        self.refresh_owned_stop();
+        if self.pending_owned_stop.is_some() {
+            return Some(true);
+        }
+        if self.safety_route(MovementPurpose::Escape, candidates, 0.75) {
+            self.safety.environmental_escape.movement =
+                self.pending_movement.as_ref().map(|m| m.runtime.id);
+            Some(true)
+        } else {
+            self.clear_environmental_escape();
+            None
+        }
+    }
+
     pub(super) async fn tick_environmental_safety(&mut self, snapshot: &Snapshot) -> Option<bool> {
         let now = Instant::now();
         let effects = observed_hostile_ground_effects(snapshot, Millis::wall_clock_now().0);
@@ -2087,12 +2322,44 @@ impl LaneEngine {
             .player
             .filter(|p| p.point.is_finite());
         let risk = position.map_or(GroundEffectRisk::Unknown, |p| effects.position_risk(p));
-        let owned_escape = self
+        let mut owned_escape = self
             .pending_movement
             .as_ref()
             .is_some_and(|m| self.owns_environmental_escape(m));
         let ground_control = self.environmental_ground_control(snapshot);
         self.safety.environmental_escape.observe(&effects, position);
+        if self.safety.environmental_escape.direct_fire.is_some() {
+            if self.safety.environmental_escape.sources.is_empty() {
+                return self
+                    .tick_direct_fire_escape(snapshot, &effects, ground_control)
+                    .await;
+            }
+            // Actual mapped exposure supersedes the damage-only attempt.
+            // It must acquire its own route through the existing stop fence.
+            if self.player_life_status() == PlayerLifeStatus::Alive
+                && self.state.runnable()
+                && self.state.activation == ActivationStage::Act
+                && !self.world_transfer_held
+            {
+                self.safety.environmental_escape.direct_fire = None;
+                self.safety.last_event = None;
+                if owned_escape {
+                    if !self
+                        .relinquish_environmental_movement(
+                            ground_control,
+                            "mapped environmental exposure superseded fire departure",
+                        )
+                        .await
+                    {
+                        return Some(false);
+                    }
+                    owned_escape = false;
+                }
+            } else {
+                self.clear_environmental_escape();
+                return None;
+            }
+        }
         if !self.safety.environmental_escape.confirmed() {
             let running = !owned_escape
                 || self
@@ -2130,23 +2397,7 @@ impl LaneEngine {
             "ground_effect_unconfirmed"
         };
         encounter.escape_routes.clear();
-        self.safety.encounter = encounter;
-        self.safety.mode = "environmental_escape";
-        self.safety.last_assessed = Some(now);
-        let event = (
-            self.safety.mode,
-            self.safety.encounter.attackers.first().map(|a| a.id),
-            self.safety.encounter.player,
-            self.safety.encounter.companions,
-        );
-        if self.safety.last_event != Some(event) {
-            self.safety.last_event = Some(event);
-            self.diagnostic(
-                DiagnosticStream::Transition,
-                "combat_survival_decision",
-                self.safety.status(),
-            );
-        }
+        self.publish_environmental_encounter(encounter, now);
         let can_escape = ground_control
             && risk == GroundEffectRisk::Intersects
             && self.state.mission.permissions.contains(PermissionSet::MOVE)
@@ -2497,6 +2748,342 @@ mod tests {
             MovementPurpose::SearchArea,
         );
         engine.pending_movement.as_ref().unwrap().runtime.id
+    }
+
+    fn direct_fire_engine(with_navigation: bool) -> (LaneEngine, mpsc::Receiver<WorkerToProxy>) {
+        let (mut engine, output) = ground_effect_engine(with_navigation);
+        engine.state.authoritative.entities.0.remove(&EntityId(7));
+        engine.state.authoritative.entities.0.remove(&EntityId(8));
+        engine.state.authoritative.session.world_entry_revision = Some(StateRevision(1));
+        engine.state.authoritative.position.provenance = MovementProvenance::Server;
+        (engine, output)
+    }
+
+    fn fire_damage() -> EnvironmentalDamage {
+        EnvironmentalDamage {
+            victim: EntityId(1),
+            kind: EnvironmentalDamageKind::Fire,
+            amount: 12,
+            absorbed: 2,
+            resisted: 3,
+            map: 1,
+            observed_at_ms: Millis::wall_clock_now().0,
+        }
+    }
+
+    fn observe_damage(engine: &mut LaneEngine, damage: EnvironmentalDamage) -> bool {
+        let delta = wow_state::reduce(
+            &mut engine.state.authoritative,
+            ProtocolObservation::EnvironmentalDamage(damage),
+        );
+        delta
+            .changed
+            .iter()
+            .any(|changed| changed == "environmental_damage")
+            && engine.observe_environmental_damage()
+    }
+
+    #[tokio::test]
+    async fn direct_environmental_fire_uses_checked_departure_and_exact_stop_fence() {
+        let (mut engine, mut output) = direct_fire_engine(true);
+        let original = queue_voluntary_route(&mut engine);
+        let damage = fire_damage();
+        assert!(observe_damage(&mut engine, damage));
+        assert_eq!(
+            engine.background_wake(PlayerLifeStatus::Alive, None, true, false),
+            Some(BackgroundWake::Environment)
+        );
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert!(
+            observed_hostile_ground_effects(&snapshot, Millis::wall_clock_now().0)
+                .areas
+                .is_empty()
+        );
+        assert_eq!(
+            snapshot.state.entities.0[&EntityId(1)].health,
+            Some((100, 100))
+        );
+        assert!(
+            engine
+                .tick_environmental_safety(&snapshot)
+                .await
+                .unwrap_or(true)
+        );
+        assert!(engine.pending_movement.is_none());
+        let WorkerToProxy::Action(stop) = output.try_recv().expect("owned stop") else {
+            panic!("expected stop");
+        };
+        assert_eq!(stop.command(), &GameplayCommand::StopMovement);
+        // No move until the exact owned-stop evidence arrives.
+        assert!(engine.pending_owned_stop.is_some());
+        assert!(
+            engine
+                .tick_environmental_safety(&snapshot)
+                .await
+                .unwrap_or(true)
+        );
+        assert!(engine.pending_movement.is_none());
+        super::super::tests::settle_test_owned_stop(&mut engine, &stop).await;
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(
+            engine.tick_environmental_safety(&snapshot).await,
+            Some(true)
+        );
+        let movement = engine
+            .pending_movement
+            .as_ref()
+            .expect("candidate route lease");
+        let id = movement.runtime.id;
+        assert_ne!(id, original);
+        assert_eq!(movement.purpose, MovementPurpose::Escape);
+        assert!(engine.owns_environmental_escape(movement));
+        assert!(!engine.owns_mapped_environmental_escape(movement));
+        assert_eq!(engine.safety.encounter.reason, "environmental_fire_damage");
+        assert_eq!(engine.safety.encounter.escape_routes.len(), 16);
+        assert!(engine.safety.encounter.escape_routes.iter().all(|p| {
+            (p.distance(snapshot.state.position.player.unwrap().point) - 8.).abs() < 0.001
+        }));
+        while let Ok(message) = output.try_recv() {
+            if let WorkerToProxy::Action(action) = message {
+                assert_eq!(action.command(), &GameplayCommand::StopMovement);
+            }
+        }
+        assert!(!observe_damage(
+            &mut engine,
+            EnvironmentalDamage {
+                observed_at_ms: damage.observed_at_ms + 1,
+                ..damage
+            }
+        ));
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(
+            engine.tick_environmental_safety(&snapshot).await,
+            Some(true)
+        );
+        assert_eq!(engine.pending_movement.as_ref().unwrap().runtime.id, id);
+        // New hostile evidence refreshes the actual route-safety input; it
+        // neither falsely declares the fire gone nor creates another lease.
+        let danger = Vec3::new(3., 0., 0.);
+        engine.state.authoritative.entities.0.insert(
+            EntityId(55),
+            wow_state::entities::EntityState {
+                id: EntityId(55),
+                kind: wow_state::entities::EntityKind::Unit,
+                position: Some(WorldPosition {
+                    point: danger,
+                    ..snapshot.state.position.player.unwrap()
+                }),
+                hostile: true,
+                health: Some((100, 100)),
+                target: Some(EntityId(1)),
+                ..Default::default()
+            },
+        );
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(
+            engine.tick_environmental_safety(&snapshot).await,
+            Some(true)
+        );
+        assert!(engine.safety.encounter.escape_danger.contains(&danger));
+        assert_eq!(engine.pending_movement.as_ref().unwrap().runtime.id, id);
+        // A terminal route outcome consumes the single attempt. The old
+        // log remains diagnostic evidence only; it cannot create a new lease.
+        engine.pending_movement = None;
+        assert_eq!(engine.tick_environmental_safety(&snapshot).await, None);
+        assert_eq!(engine.tick_environmental_safety(&snapshot).await, None);
+        assert!(!engine.safety.environmental_escape.confirmed());
+        assert!(engine.pending_movement.is_none());
+        assert!(observe_damage(
+            &mut engine,
+            EnvironmentalDamage {
+                observed_at_ms: damage.observed_at_ms + 2,
+                ..damage
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn environmental_fire_observation_wakes_the_normal_mission_scheduler() {
+        let (mut engine, mut output) = direct_fire_engine(true);
+        let original = queue_voluntary_route(&mut engine);
+        assert!(
+            engine
+                .handle(LaneMessage::Observation(
+                    ProtocolObservation::EnvironmentalDamage(fire_damage())
+                ))
+                .await
+        );
+        assert!(
+            engine
+                .state
+                .authoritative
+                .last_environmental_damage
+                .is_some()
+        );
+        assert!(engine.direct_fire_escape_pending());
+        assert!(engine.pending_movement.is_none());
+        let WorkerToProxy::Action(stop) = output.try_recv().expect("woke existing stop handoff")
+        else {
+            panic!("expected stop");
+        };
+        super::super::tests::settle_test_owned_stop(&mut engine, &stop).await;
+        assert!(engine.tick_mission().await);
+        let movement = engine
+            .pending_movement
+            .as_ref()
+            .expect("owned departure candidate");
+        assert_ne!(movement.runtime.id, original);
+        assert!(engine.owns_environmental_escape(movement));
+        assert!(!engine.owns_mapped_environmental_escape(movement));
+    }
+
+    #[tokio::test]
+    async fn mapped_area_supersedes_damage_only_fire_attempt() {
+        let (mut engine, mut output) = direct_fire_engine(true);
+        assert!(observe_damage(&mut engine, fire_damage()));
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(
+            engine.tick_environmental_safety(&snapshot).await,
+            Some(true)
+        );
+        let before = engine.pending_movement.as_ref().unwrap().runtime.id;
+        let (mapped, _) = ground_effect_engine(true);
+        for source in [EntityId(7), EntityId(8)] {
+            engine.state.authoritative.entities.0.insert(
+                source,
+                mapped.state.authoritative.entities.0[&source].clone(),
+            );
+        }
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(
+            engine.tick_environmental_safety(&snapshot).await,
+            Some(true)
+        );
+        assert!(engine.pending_movement.is_none());
+        assert!(engine.safety.environmental_escape.direct_fire.is_none());
+        let WorkerToProxy::Action(stop) = output.try_recv().expect("mapped hazard handoff stop")
+        else {
+            panic!("expected stop");
+        };
+        super::super::tests::settle_test_owned_stop(&mut engine, &stop).await;
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(
+            engine.tick_environmental_safety(&snapshot).await,
+            Some(true)
+        );
+        let movement = engine.pending_movement.as_ref().unwrap();
+        assert_ne!(movement.runtime.id, before);
+        assert!(engine.owns_mapped_environmental_escape(movement));
+        assert_eq!(engine.safety.encounter.reason, "hostile_ground_effect");
+    }
+
+    #[tokio::test]
+    async fn direct_environmental_fire_ignores_nonharmful_other_or_manual_evidence() {
+        let (mut engine, mut output) = direct_fire_engine(true);
+        let damage = fire_damage();
+        // A nearby game object with no typed damage or hostile area
+        // observation is not sufficient evidence of a harmful fire.
+        engine.state.authoritative.entities.0.insert(
+            EntityId(44),
+            wow_state::entities::EntityState {
+                id: EntityId(44),
+                kind: wow_state::entities::EntityKind::GameObject,
+                position: engine.state.authoritative.position.player,
+                ..Default::default()
+            },
+        );
+        for rejected in [
+            EnvironmentalDamage {
+                victim: EntityId(99),
+                ..damage
+            },
+            EnvironmentalDamage { map: 2, ..damage },
+            EnvironmentalDamage {
+                amount: 0,
+                absorbed: 12,
+                ..damage
+            },
+            EnvironmentalDamage {
+                kind: EnvironmentalDamageKind::Fall,
+                ..damage
+            },
+            EnvironmentalDamage {
+                kind: EnvironmentalDamageKind::Drowning,
+                ..damage
+            },
+            EnvironmentalDamage {
+                kind: EnvironmentalDamageKind::Slime,
+                ..damage
+            },
+            EnvironmentalDamage {
+                kind: EnvironmentalDamageKind::Lava,
+                ..damage
+            },
+            EnvironmentalDamage {
+                kind: EnvironmentalDamageKind::Exhausted,
+                ..damage
+            },
+        ] {
+            assert!(!observe_damage(&mut engine, rejected));
+        }
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(engine.tick_environmental_safety(&snapshot).await, None);
+        assert!(engine.pending_movement.is_none());
+        assert!(output.try_recv().is_err());
+        assert!(observe_damage(&mut engine, damage));
+        assert!(
+            engine
+                .handle(LaneMessage::SetPause(PauseReasons::PLAYER_CONTROL))
+                .await
+        );
+        assert!(!engine.safety.environmental_escape.confirmed());
+        assert!(!observe_damage(&mut engine, damage));
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(engine.tick_environmental_safety(&snapshot).await, None);
+        assert!(engine.pending_movement.is_none());
+        assert!(output.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn environmental_fire_exhausted_candidates_defer_without_stopping_valid_work() {
+        let (mut engine, mut output) = direct_fire_engine(true);
+        let route = queue_voluntary_route(&mut engine);
+        let origin = engine.state.authoritative.position.player.unwrap();
+        // Existing route failure evidence, not a guessed hazard area.
+        for point in ring(origin.point, 8.) {
+            engine
+                .safety
+                .escape_failures
+                .record(WorldPosition { point, ..origin }, Instant::now());
+        }
+        assert!(observe_damage(&mut engine, fire_damage()));
+        let snapshot = Snapshot::from_state(&engine.state.authoritative);
+        assert_eq!(engine.tick_environmental_safety(&snapshot).await, None);
+        assert_eq!(engine.tick_environmental_safety(&snapshot).await, None);
+        assert_eq!(engine.pending_movement.as_ref().unwrap().runtime.id, route);
+        assert!(!engine.safety.environmental_escape.confirmed());
+        assert!(output.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn direct_environmental_fire_yields_when_no_grounded_navigation_or_owner() {
+        for scenario in 0..6 {
+            let (mut engine, mut output) = direct_fire_engine(scenario != 0);
+            assert!(observe_damage(&mut engine, fire_damage()));
+            match scenario {
+                1 => engine.state.authoritative.control.mover = Some(EntityId(33)),
+                2 => engine.state.authoritative.transport.attached = Some(true),
+                3 => engine.state.ownership = engine.state.ownership.next(),
+                4 => engine.state.mission.permissions.remove(PermissionSet::MOVE),
+                5 => engine.state.authoritative.position.flags = 0x0000_1000,
+                _ => {}
+            }
+            let snapshot = Snapshot::from_state(&engine.state.authoritative);
+            assert_eq!(engine.tick_environmental_safety(&snapshot).await, None);
+            assert!(engine.pending_movement.is_none());
+            assert!(!engine.safety.environmental_escape.confirmed());
+            assert!(output.try_recv().is_err());
+        }
     }
 
     #[tokio::test]

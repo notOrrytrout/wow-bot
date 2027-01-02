@@ -529,6 +529,29 @@ impl LocalVisionHistory {
         context: VisionContext,
         environment_request: EnvironmentRequest,
     ) {
+        self.update_with_policy(controller, context, environment_request, false)
+            .await;
+    }
+
+    /// One normal scan for an exact stationary turn scope. Do not launch a
+    /// replacement scan while the actor compares the completed observation.
+    pub(super) async fn update_once(
+        &mut self,
+        controller: &MovementController,
+        context: VisionContext,
+        environment_request: EnvironmentRequest,
+    ) {
+        self.update_with_policy(controller, context, environment_request, true)
+            .await;
+    }
+
+    async fn update_with_policy(
+        &mut self,
+        controller: &MovementController,
+        context: VisionContext,
+        environment_request: EnvironmentRequest,
+        once: bool,
+    ) {
         self.refresh_context(context, Instant::now());
         if self.job.as_ref().is_some_and(|job| job.task.is_finished()) {
             let job = self.job.take().expect("completed vision job");
@@ -540,7 +563,12 @@ impl LocalVisionHistory {
             }
             self.record_scan(job.request, context, Instant::now(), scan);
         }
-        if self.job.is_some() {
+        if self.job.is_some()
+            || (once
+                && self
+                    .last_request
+                    .is_some_and(|r| same_survey_context(r.context, context)))
+        {
             return;
         }
         let Some(lease) = self.try_scan_slot() else {
@@ -1810,6 +1838,45 @@ mod tests {
         assert!(h.initial_sample_pending(moved, Instant::now()));
         assert!(h.latest_fresh(moved, Instant::now()).is_none());
         assert_ne!(h.job.as_ref().unwrap().request.sequence, sequence);
+    }
+
+    #[tokio::test]
+    async fn one_current_turn_sample_does_not_retry_a_completed_unknown() {
+        let start = Instant::now() - SAMPLE_INTERVAL * 2;
+        let original = context(start);
+        let directory = std::env::temp_dir();
+        let controller = MovementController::new_with_mmaps(
+            wow_navigation::TerrainSampler::new(&directory).unwrap(),
+            &directory,
+        )
+        .unwrap();
+        let mut history = LocalVisionHistory::default();
+        let release = history.hold_test_sample(original, start);
+        let sequence = history.pending.unwrap().sequence;
+        release.send(()).unwrap();
+        while !history.test_sample_finished() {
+            tokio::task::yield_now().await;
+        }
+        history
+            .update_once(&controller, original, EnvironmentRequest::default())
+            .await;
+        assert!(history.job.is_none());
+        assert!(history.pending.is_none());
+        assert_eq!(history.last_request.unwrap().sequence, sequence);
+        assert!(!history.initial_sample_pending(original, Instant::now()));
+        history
+            .update_once(&controller, original, EnvironmentRequest::default())
+            .await;
+        assert!(history.job.is_none());
+        assert_eq!(history.last_request.unwrap().sequence, sequence);
+        let changed = VisionContext {
+            facing: original.facing + 1.,
+            ..original
+        };
+        history
+            .update_once(&controller, changed, EnvironmentRequest::default())
+            .await;
+        assert_ne!(history.last_request.unwrap().sequence, sequence);
     }
 
     #[test]

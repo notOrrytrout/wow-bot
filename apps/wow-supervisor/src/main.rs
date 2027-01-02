@@ -2327,36 +2327,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn supervisor_rejects_unversioned_worker_before_installing_lane() {
-        let (mut worker, reader) = tokio::io::duplex(256);
-        let (writer, _worker_read) = tokio::io::duplex(256);
-        write_frame(
-            &mut worker,
-            &WorkerWire::Hello {
-                lane: LaneId(4),
-                generation: WorkerGeneration(2),
-                protocol: 0,
-            },
-        )
-        .await
-        .unwrap();
-        let (disconnect, mut disconnections) = mpsc::unbounded_channel();
-        let (_shutdown, shutdown_rx) = watch::channel(false);
-        let result = supervise_connection(
-            reader,
-            writer,
-            Arc::new(HashMap::new()),
-            disconnect,
-            shutdown_rx,
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-        assert!(result.contains("does not match supervisor protocol"));
-        assert!(
-            disconnections.try_recv().is_err(),
-            "no attached lane was disconnected"
-        );
+    async fn supervisor_rejects_incompatible_worker_before_installing_lane() {
+        for protocol in [0, 16] {
+            let (mut worker, reader) = tokio::io::duplex(256);
+            let (writer, _worker_read) = tokio::io::duplex(256);
+            write_frame(
+                &mut worker,
+                &WorkerWire::Hello {
+                    lane: LaneId(4),
+                    generation: WorkerGeneration(2),
+                    protocol,
+                },
+            )
+            .await
+            .unwrap();
+            let (disconnect, mut disconnections) = mpsc::unbounded_channel();
+            let (_shutdown, shutdown_rx) = watch::channel(false);
+            let result = supervise_connection(
+                reader,
+                writer,
+                Arc::new(HashMap::new()),
+                disconnect,
+                shutdown_rx,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(result.contains(&format!(
+                "worker protocol {protocol} does not match supervisor protocol 17"
+            )));
+            assert!(
+                disconnections.try_recv().is_err(),
+                "no attached lane was disconnected"
+            );
+        }
     }
 
     async fn check_worker_failure(duplicate_hello: bool) {

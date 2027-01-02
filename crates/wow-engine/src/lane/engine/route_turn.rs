@@ -2,6 +2,10 @@
 use super::*;
 use crate::action::spatial::{angular_distance, desired_orientation};
 use std::f32::consts::{FRAC_PI_4, PI, TAU};
+use wow_navigation::{
+    LocomotionMode,
+    detour::{LocalVisionFrame, VISION_FOV_DEGREES},
+};
 
 #[derive(Clone, Debug, Default)]
 pub(super) enum RouteTurn {
@@ -78,6 +82,12 @@ impl LaneEngine {
         {
             if self.last_dispatch == DispatchOutcome::Sent {
                 current.last_step = Some(step_started_at);
+                if matches!(current.route_turn, RouteTurn::Done)
+                    && let Some(review) = current.initial_turn_review.as_deref_mut()
+                    && let Some(receipt) = self.physical_facing
+                {
+                    review.final_action = Some(receipt.action);
+                }
             } else {
                 current.route_turn = prior_turn;
             }
@@ -123,6 +133,370 @@ impl RouteTurn {
         let requested = (from + delta / intervals).rem_euclid(TAU);
         *self = Self::Turning { requested, target };
         Some(requested)
+    }
+}
+
+/// One optional comparison at an untravelled ordinary departure. The old
+/// checked strip remains installed until an independent onward proof wins.
+/// A requested turn is not a written heading and does not refresh position.
+#[derive(Clone, Debug)]
+pub(super) struct InitialTurnReview {
+    pub(super) request: wow_navigation::GroundStaticJoinRequest,
+    pub(super) raw: wow_navigation::PlannedRoute,
+    pub(super) first: wow_navigation::CheckedGroundHorizon,
+    revision: u64,
+    work: QuestWorkId,
+    movement: MovementId,
+    world: QuestReceiptContext,
+    pose_time: u32,
+    pub(super) final_action: Option<ActionId>,
+    pub(super) written: Option<f32>,
+    pub(super) in_flight: bool,
+    survey_assets: Option<wow_navigation::VisionAssetEvidence>,
+}
+
+impl InitialTurnReview {
+    pub(super) fn new(
+        engine: &LaneEngine,
+        movement: &PendingMovement,
+        controller: &wow_navigation::MovementController,
+        request: wow_navigation::GroundStaticJoinRequest,
+        raw: wow_navigation::PlannedRoute,
+        first: wow_navigation::CheckedGroundHorizon,
+    ) -> Option<Self> {
+        Some(Self {
+            request,
+            raw,
+            first,
+            revision: controller.installed_route_revision()?,
+            work: movement.work.id,
+            movement: movement.runtime.id,
+            world: QuestReceiptContext::capture(&engine.state),
+            pose_time: engine.state.authoritative.position.client_time,
+            final_action: None,
+            written: None,
+            in_flight: false,
+            survey_assets: None,
+        })
+    }
+
+    pub(super) fn current(
+        &self,
+        engine: &LaneEngine,
+        movement: &PendingMovement,
+        player: WorldPosition,
+    ) -> bool {
+        self.movement == movement.runtime.id
+            && self.work == movement.work.id
+            && engine
+                .current_work
+                .as_ref()
+                .is_some_and(|w| w.id == self.work)
+            && self.world.world_entry.is_some()
+            && self.world == QuestReceiptContext::capture(&engine.state)
+            && self.world.matches(&engine.state)
+            && engine
+                .state
+                .mission
+                .permissions
+                .contains(PermissionSet::MOVE)
+            && movement.destination_map_known
+            && movement.destination.map == player.map
+            && movement.floor_transition.is_none()
+            && movement.abbey_ingress.is_none()
+            && matches!(movement.search_detour, SearchDetour::Direct)
+            && self.request.current == player
+            && self.request.destination == movement.route_target()
+            && self.request.acceptable_range == movement.acceptable_range
+            && self.pose_time == engine.state.authoritative.position.client_time
+            && !movement.awaiting_progress
+            && movement.lifecycle.dispatched.is_none()
+            && engine.pending_physical_step.is_none()
+            && engine
+                .ordinary_ground_prefix_context(movement, LocomotionMode::Ground)
+                .is_some_and(|context| {
+                    self.request.context.character == context.character
+                        && (ValidityStamp {
+                            state: context.stamp.state,
+                            ..self.request.context.stamp
+                        }) == context.stamp
+                })
+            && engine.separation_pose_evidence(player).is_some()
+            && ground_candidate::checked_chain_assets_current(&self.first)
+            && (!self.in_flight
+                || self
+                    .survey_assets
+                    .as_ref()
+                    .is_some_and(wow_navigation::VisionAssetEvidence::current))
+            && engine.movement_controller.as_ref().is_some_and(|c| {
+                c.installed_route_revision() == Some(self.revision)
+                    && c.route_is_ready(player, movement.route_target())
+            })
+    }
+}
+
+/// An independent survey is relevant only to the angular footprint it
+/// observed; outside the fan is Unknown, not obstructed.
+pub(super) fn departure_outside_survey(
+    frame: &LocalVisionFrame,
+    origin: WorldPosition,
+    first: &wow_navigation::CheckedGroundHorizon,
+) -> bool {
+    first
+        .segment
+        .points()
+        .get(1)
+        .and_then(|&point| desired_orientation(origin.point, point))
+        .is_some_and(|heading| {
+            angular_distance(frame.facing, heading) > VISION_FOV_DEGREES.to_radians() / 2.
+        })
+}
+
+impl LaneEngine {
+    /// Consume an exact existing physical-facing write. Never replace the
+    /// accepted position or classify a requested orientation as server truth.
+    pub(super) fn observe_initial_route_turn(
+        &mut self,
+        prediction: &LocalMovementPrediction,
+        receipt: PhysicalFacingReceipt,
+    ) {
+        let ProtocolObservation::FacingWritten {
+            action, position, ..
+        } = &prediction.observation
+        else {
+            return;
+        };
+        let Some(movement) = self.pending_movement.as_ref() else {
+            return;
+        };
+        let Some(review) = movement.initial_turn_review.as_deref() else {
+            return;
+        };
+        let Some(player) = self.active_mover_position() else {
+            return;
+        };
+        if review.final_action != Some(*action)
+            || review.written.is_some()
+            || !matches!(movement.route_turn, RouteTurn::Done)
+            || !review.current(self, movement, player)
+            || position.point != player.point
+            || position.map != player.map
+            || !self.local_movement_is_current(prediction)
+            || (ValidityStamp {
+                state: self.state.stamp().state,
+                ..receipt.stamp
+            }) != self.state.stamp()
+        {
+            return;
+        }
+        if let Some(review) = self
+            .pending_movement
+            .as_mut()
+            .and_then(|m| m.initial_turn_review.as_deref_mut())
+        {
+            review.written = Some(position.orientation);
+            let movement_id = self.pending_movement.as_ref().map(|m| m.runtime.id.0);
+            self.diagnostic(DiagnosticStream::Navigation,"movement_post_turn_write",
+                serde_json::json!({"movement_id":movement_id,"action_id":action.get(),"written_heading":position.orientation,"source":"exact_local_write"}));
+        }
+    }
+
+    /// After the existing stationary turn, use the shared current survey and
+    /// optional planner budget once. If the survey is absent, stale, busy or
+    /// unproved, retain the installed checked incumbent and dispatch normally.
+    pub(super) fn service_initial_turn_review(
+        &mut self,
+        movement: &mut PendingMovement,
+        player: WorldPosition,
+        controller: &wow_navigation::MovementController,
+        risk: &ground_effect_route::GroundRouteRisk,
+    ) -> bool {
+        let Some(review) = movement.initial_turn_review.as_deref() else {
+            return false;
+        };
+        if !review.current(self, movement, player) || review.written.is_none() {
+            movement.initial_turn_review = None;
+            return false;
+        }
+        if review.in_flight {
+            // A retired or missing optional worker cannot fence a checked
+            // departure. Let the ordinary actor retain the legal incumbent.
+            if self.route_job.as_ref().is_some_and(|job| {
+                job.post_turn
+                    && job.token.movement == movement.runtime.id
+                    && job.token.epoch == movement.runtime.epoch
+            }) {
+                return true;
+            }
+            movement.initial_turn_review = None;
+            return false;
+        }
+        let Some(context) =
+            self.navigation_vision_context(movement, player, LocomotionMode::Ground)
+        else {
+            movement.initial_turn_review = None;
+            return false;
+        };
+        let Some((frame, _)) = self.local_vision.latest_fresh(context, Instant::now()) else {
+            if self
+                .local_vision
+                .initial_sample_pending(context, Instant::now())
+            {
+                return true;
+            }
+            movement.initial_turn_review = None;
+            return false;
+        };
+        let heading = review.written.unwrap();
+        if !frame.is_fresh(Instant::now(), player, heading)
+            || !frame.far_support_gap_near_route(review.raw.points())
+            || self.route_job.is_some()
+        {
+            movement.initial_turn_review = None;
+            return false;
+        }
+        let Ok(permit) = controller.try_acquire_route_planning_slot() else {
+            movement.initial_turn_review = None;
+            return false;
+        };
+        let worker = controller.clone();
+        let frame = frame.clone();
+        let survey_assets = frame.assets.clone();
+        let Some(preview_context) =
+            self.ordinary_ground_prefix_context(movement, LocomotionMode::Ground)
+        else {
+            movement.initial_turn_review = None;
+            return false;
+        };
+        let scope = ground_candidate::CandidateScope {
+            request: wow_navigation::GroundStaticJoinRequest {
+                context: preview_context,
+                ..review.request
+            },
+            movement: movement.runtime.id.0,
+            work: movement.work.id.0,
+            installed_revision: Some(review.revision),
+        };
+        let trail = self.ground_history.trail(movement, preview_context).clone();
+        let incumbent = review.first.clone();
+        let risk = risk.clone();
+        let purpose = movement.purpose;
+        let memory = self.local_vision.static_blocks.clone();
+        let diagnostics = self.diagnostics.clone();
+        let lane = self.state.lane;
+        let cancellation = crate::runtime::CancellationToken::new();
+        let worker_token = cancellation.clone();
+        let task = tokio::task::spawn_blocking(move || -> RouteJobResult {
+            let _permit = permit;
+            let budget = RouteWorkerQuota::new(OPTIONAL_ROUTE_WORK_CHECKPOINTS);
+            let stop = || {
+                worker_token.is_cancelled()
+                    || !budget.take()
+                    || !frame.is_fresh(Instant::now(), player, heading)
+                    || worker.installed_route_revision() != scope.installed_revision
+            };
+            let fallback = || {
+                Err(RoutePlanError::Navigation(
+                    wow_navigation::NavigationError::RoutePlanningCancelled,
+                ))
+            };
+            let Some((old, failed)) = ground_candidate::inspect_failed_far_continuation(
+                &worker, scope, &incumbent, &trail, &risk, &stop,
+            ) else {
+                return fallback();
+            };
+            let candidates = frame.far_continuation_candidates(failed.to());
+            if let Some(logger) = &diagnostics {
+                logger.record(DiagnosticStream::Navigation,lane,"movement_post_turn_continuation_inspected",
+                    serde_json::json!({"movement_id":scope.movement,"work_id":scope.work,"origin":player,
+                        "written_heading":heading,"goal":scope.request.destination,"failed_from":failed.from(),
+                        "failed_to":failed.to(),"scope":failed.scope_name(),"candidates":candidates,"movement_authority":false,
+                        "survey_facing":frame.facing,"origin_support":frame.origin_support,
+                        "directional":frame.directional_evidence()}));
+            }
+            for contact in candidates.into_iter().take(4) {
+                if stop() {
+                    break;
+                }
+                if memory.rejects(player, contact)
+                    || worker
+                        .validate_grounded_waypoint(WorldPosition {
+                            point: contact,
+                            ..player
+                        })
+                        .is_err()
+                {
+                    continue;
+                }
+                let Ok(raw) =
+                    worker.plan_ground_route_via(player, contact, scope.request.destination, &stop)
+                else {
+                    continue;
+                };
+                if validate_route_candidate(&raw, player, &risk, purpose, None).is_err()
+                    || trail.returns(raw.points())
+                {
+                    continue;
+                }
+                let Some(first) =
+                    worker.checked_ground_horizon(&raw, scope.request, &stop, |from, next| {
+                        risk.allows_step(from, next)
+                    })
+                else {
+                    continue;
+                };
+                let Some(mut admitted) =
+                    AdmittedGroundHorizon::history_checked(&trail, first, false, false)
+                else {
+                    continue;
+                };
+                let proved = ground_candidate::prove_distinct_far_continuation(
+                    &worker,
+                    ground_candidate::FarContinuationComparison {
+                        scope,
+                        incumbent: &old,
+                        failed: &failed,
+                        via: contact,
+                    },
+                    &admitted.proof,
+                    &trail,
+                    &risk,
+                    &stop,
+                );
+                if let Some(logger) = &diagnostics {
+                    logger.record(DiagnosticStream::Navigation,lane,"movement_post_turn_continuation_compared",
+                        serde_json::json!({"movement_id":scope.movement,"contact":contact,
+                            "distinct_checked_onward":proved.is_some(),"actual_install_required":true}));
+                }
+                if let Some(proof) = proved
+                    && !stop()
+                {
+                    admitted.proof = proof;
+                    return Ok((scope.request.destination, raw, false, None, Some(admitted)));
+                }
+            }
+            fallback()
+        });
+        let review = movement.initial_turn_review.as_deref_mut().unwrap();
+        review.in_flight = true;
+        review.survey_assets = survey_assets;
+        self.route_job = Some(RoutePlanJob {
+            token: crate::movement::ReplanToken {
+                movement: movement.runtime.id,
+                epoch: movement.runtime.epoch,
+            },
+            stamped: crate::runtime::Stamped {
+                stamp: self.state.stamp(),
+                value: player,
+            },
+            cancellation,
+            started_at: Instant::now(),
+            turning_departure: None,
+            giver_context: None,
+            post_turn: true,
+            task: RoutePlanTask::Ordinary(task),
+        });
+        true
     }
 }
 

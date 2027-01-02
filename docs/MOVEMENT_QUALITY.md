@@ -262,7 +262,7 @@ alter the client timestamp, grant authority to general equal-time samples,
 or clear a bot route's separate server landing gate. A valid landing clears
 the matching airborne hold. The normal idle-resumption checks still apply.
 This evidence was introduced in private worker
-protocol 14; current matching builds use protocol 16. The regression tests
+protocol 14; current matching builds use protocol 17. The regression tests
 model the captured timestamp ordering, not live behavior.
 
 The attended visual projection is unchanged by the manual return fix.

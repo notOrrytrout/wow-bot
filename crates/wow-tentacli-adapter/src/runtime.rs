@@ -25,7 +25,12 @@ use tokio::sync::RwLock;
 use wow_domain::binary::{array_at, read_packed_guid, u16_le, u32_le};
 use wow_domain::time::Millis;
 use wow_domain::{EntityId, WorldPosition};
-use wow_state::{ProtocolObservation, capabilities::TalentRank, inventory::InventoryItemInstance};
+use wow_state::{
+    ProtocolObservation,
+    capabilities::TalentRank,
+    environmental_damage::{EnvironmentalDamage, EnvironmentalDamageKind},
+    inventory::InventoryItemInstance,
+};
 
 use crate::objects::{object_to_entity, object_to_entity_for_player};
 mod motion;
@@ -60,6 +65,32 @@ fn backpack_capacity_preserves_known_unknown_and_full_distinction() {
 const SMSG_TALENTS_INFO: u16 = 0x04c0;
 const SMSG_TOTEM_CREATED: u16 = 0x0413;
 const SMSG_CANCEL_AUTO_REPEAT: u16 = 0x029c;
+
+fn parse_environmental_damage(
+    body: &[u8],
+    owner: EntityId,
+    map: u32,
+    observed_at: Millis,
+) -> Option<EnvironmentalDamage> {
+    // AzerothCore EnvironmentalDamageLog uses a full GUID, not a packed GUID.
+    // Amount is already calculated by the server; retain the other fields separately.
+    if body.len() != 21 || owner.0 == 0 {
+        return None;
+    }
+    let victim = EntityId(u64::from_le_bytes(array_at(body, 0)?));
+    if victim != owner {
+        return None;
+    }
+    Some(EnvironmentalDamage {
+        victim,
+        kind: EnvironmentalDamageKind::from_wire(body[8])?,
+        amount: u32_le(&body[9..13])?,
+        absorbed: u32_le(&body[13..17])?,
+        resisted: u32_le(&body[17..21])?,
+        map,
+        observed_at_ms: observed_at.0,
+    })
+}
 
 fn parse_totem_created(body: &[u8], observed_at: Millis) -> Option<wow_state::totems::OwnedTotem> {
     // Stock TotemCreated: elemental slot, full GUID, duration (ms), creating spell ID.
@@ -844,6 +875,12 @@ impl ObjectObservationRuntime {
         if self.world_initialized
             && let Some(owner) = self.player_guid
         {
+            if opcode == tentacli::plugins::wow::wotlk::opcodes::Opcode::SMSG_ENVIRONMENTALDAMAGELOG
+                && let Some(damage) =
+                    parse_environmental_damage(body, owner, self.map_id, Millis::wall_clock_now())
+            {
+                observations.push(ProtocolObservation::EnvironmentalDamage(damage));
+            }
             if opcode == tentacli::plugins::wow::wotlk::opcodes::Opcode::SMSG_PERIODICAURALOG
                 && let Some(update) =
                     self.observe_ground_tick(owner, body, Millis::wall_clock_now().0)
@@ -2100,6 +2137,102 @@ impl<'a> TalentPacketReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stock_environmental_fire_packet_is_observed() {
+        let mut runtime = ObjectObservationRuntime::new().expect("object observer");
+        let owner = EntityId(42);
+        runtime.apply_world_position(WorldPosition::default(), Some(owner));
+        let mut body = owner.0.to_le_bytes().to_vec();
+        body.push(5);
+        for value in [12_u32, 2, 3] {
+            body.extend(value.to_le_bytes());
+        }
+        let observations = runtime.observe(0x01fc, &body).await.unwrap();
+        assert!(
+            observations.iter().any(|observation| matches!(
+                observation,
+                ProtocolObservation::EnvironmentalDamage(damage)
+                    if damage.victim == owner && damage.map == 0
+                        && damage.kind == EnvironmentalDamageKind::Fire
+                        && damage.amount == 12 && damage.absorbed == 2 && damage.resisted == 3
+            )),
+            "server fire damage must be observable"
+        );
+    }
+
+    #[tokio::test]
+    async fn environmental_damage_requires_exact_frame_type_owner_and_world() {
+        let owner = EntityId(42);
+        let mut runtime = ObjectObservationRuntime::new().unwrap();
+        let mut body = owner.0.to_le_bytes().to_vec();
+        body.push(5);
+        for value in [u32::MAX, 4, 5] {
+            body.extend(value.to_le_bytes());
+        }
+        assert!(runtime.observe(0x01fc, &body).await.unwrap().is_empty());
+        runtime.apply_world_position(
+            WorldPosition {
+                map: 7,
+                ..Default::default()
+            },
+            Some(owner),
+        );
+        for len in 0..body.len() {
+            assert!(
+                runtime
+                    .observe(0x01fc, &body[..len])
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let mut malformed = body.clone();
+        malformed.push(0);
+        assert!(
+            runtime
+                .observe(0x01fc, &malformed)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        malformed.pop();
+        for kind in [6, 255] {
+            malformed[8] = kind;
+            assert!(
+                runtime
+                    .observe(0x01fc, &malformed)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        malformed[8] = 5;
+        malformed[..8].copy_from_slice(&43_u64.to_le_bytes());
+        assert!(
+            runtime
+                .observe(0x01fc, &malformed)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(parse_environmental_damage(&[0; 21], EntityId(0), 7, Millis(0)).is_none());
+        for (wire, kind) in [
+            (0, EnvironmentalDamageKind::Exhausted),
+            (1, EnvironmentalDamageKind::Drowning),
+            (2, EnvironmentalDamageKind::Fall),
+            (3, EnvironmentalDamageKind::Lava),
+            (4, EnvironmentalDamageKind::Slime),
+            (5, EnvironmentalDamageKind::Fire),
+        ] {
+            body[8] = wire;
+            assert!(matches!(
+                runtime.observe(0x01fc, &body).await.unwrap().as_slice(),
+                [ProtocolObservation::EnvironmentalDamage(damage)]
+                    if damage.kind == kind && damage.map == 7 && damage.amount == u32::MAX
+            ));
+        }
+    }
 
     #[test]
     fn periodic_damage_needs_a_unique_current_player_source() {

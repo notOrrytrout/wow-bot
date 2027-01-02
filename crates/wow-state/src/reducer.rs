@@ -142,6 +142,7 @@ fn clear_world_transients(state: &mut AuthoritativeState) {
     state.trainer = Default::default();
     state.active_casts.clear();
     state.observed_pvp_pressure.clear();
+    state.last_environmental_damage = None;
     state.capabilities.overpower_combo = None;
     state.capabilities.taste_for_blood_consumed = false;
     // A world transition drops local member objects, not server membership.
@@ -231,6 +232,7 @@ fn reset_session_observations(
             "pet",
             "totems",
             "active_casts",
+            "environmental_damage",
         ]
         .map(str::to_owned),
     );
@@ -280,6 +282,22 @@ pub fn reduce_with_movement_provenance(
         return delta;
     }
     match observation {
+        ProtocolObservation::EnvironmentalDamage(damage) => {
+            if provenance.is_server()
+                && state.session.in_world
+                && !state.session.awaiting_world_entry
+                && state.session.world_entry_revision.is_some()
+                && damage.victim.0 != 0
+                && state.session.character_guid == Some(damage.victim.0)
+                && state
+                    .position
+                    .player
+                    .is_some_and(|position| position.map == damage.map)
+            {
+                state.last_environmental_damage = Some(damage);
+                delta.changed.push("environmental_damage".into());
+            }
+        }
         ProtocolObservation::TaxiClientAvailable {
             attended,
             headless_completion,
@@ -409,6 +427,7 @@ pub fn reduce_with_movement_provenance(
                     "pet",
                     "totems",
                     "active_casts",
+                    "environmental_damage",
                     "group",
                     "quests",
                     "inventory",
@@ -2566,6 +2585,104 @@ mod tests {
             assert!(state.professions.skills.is_empty());
             assert!(!state.professions.known);
         }
+    }
+
+    #[test]
+    fn environmental_damage_is_world_scoped_server_evidence_not_health() {
+        use crate::environmental_damage::{EnvironmentalDamage, EnvironmentalDamageKind};
+        let mut state = AuthoritativeState::default();
+        let damage = EnvironmentalDamage {
+            victim: EntityId(7),
+            kind: EnvironmentalDamageKind::Fire,
+            amount: 45,
+            absorbed: 2,
+            resisted: 3,
+            map: 1,
+            observed_at_ms: 100,
+        };
+        assert!(
+            reduce(&mut state, ProtocolObservation::EnvironmentalDamage(damage))
+                .changed
+                .is_empty()
+        );
+        reduce(
+            &mut state,
+            ProtocolObservation::EnteredWorld {
+                character_guid: 7,
+                position: Some(WorldPosition {
+                    map: 1,
+                    ..Default::default()
+                }),
+            },
+        );
+        state.entities.0.insert(
+            EntityId(7),
+            EntityState {
+                id: EntityId(7),
+                health: Some((100, 100)),
+                ..Default::default()
+            },
+        );
+        for rejected in [
+            EnvironmentalDamage {
+                victim: EntityId(8),
+                ..damage
+            },
+            EnvironmentalDamage {
+                victim: EntityId(0),
+                ..damage
+            },
+            EnvironmentalDamage { map: 2, ..damage },
+        ] {
+            assert!(
+                reduce(
+                    &mut state,
+                    ProtocolObservation::EnvironmentalDamage(rejected)
+                )
+                .changed
+                .is_empty()
+            );
+        }
+        assert!(
+            reduce_with_movement_provenance(
+                &mut state,
+                ProtocolObservation::EnvironmentalDamage(damage),
+                MovementProvenance::BotPrediction
+            )
+            .changed
+            .is_empty()
+        );
+        assert!(state.last_environmental_damage.is_none());
+        assert_eq!(
+            reduce(&mut state, ProtocolObservation::EnvironmentalDamage(damage)).changed,
+            ["environmental_damage"]
+        );
+        assert_eq!(state.last_environmental_damage, Some(damage));
+        assert_eq!(state.entities.0[&EntityId(7)].health, Some((100, 100)));
+        assert_eq!(state.entities.0.len(), 1);
+        reduce(
+            &mut state,
+            ProtocolObservation::WorldChanged {
+                character_guid: 7,
+                position: WorldPosition {
+                    map: 2,
+                    ..Default::default()
+                },
+            },
+        );
+        assert!(state.last_environmental_damage.is_none());
+        assert!(
+            reduce(&mut state, ProtocolObservation::EnvironmentalDamage(damage))
+                .changed
+                .is_empty()
+        );
+        reduce(&mut state, ProtocolObservation::LeftWorld);
+        assert!(state.last_environmental_damage.is_none());
+        assert!(
+            reduce(&mut state, ProtocolObservation::EnvironmentalDamage(damage))
+                .changed
+                .is_empty()
+        );
     }
 
     #[test]

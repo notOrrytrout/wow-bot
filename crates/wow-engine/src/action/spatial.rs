@@ -8,7 +8,7 @@ const INTERACTION_APPROACH_RANGE: f32 = 4.0;
 // True reward/turn-in stages use the smaller local arrival envelope.
 pub const TURN_IN_INTERACTION_MAX_RANGE: f32 = 3.75;
 const TURN_IN_INTERACTION_APPROACH_RANGE: f32 = 3.0;
-const TURN_IN_NPC_FRONT_TOLERANCE: f32 = 0.6;
+pub(crate) const TURN_IN_NPC_FRONT_TOLERANCE: f32 = 0.6;
 // Keep the corpse approach inside the server interaction limit.
 const CORPSE_LOOT_SAFE_RANGE: f32 = 2.5;
 pub const NPC_FRONT_STANDOFF: f32 = 2.0;
@@ -411,6 +411,13 @@ pub fn first_safe_npc_approach_point(
     standoff: f32,
     mut is_safe: impl FnMut(Vec3) -> Option<Vec3>,
 ) -> Option<Vec3> {
+    npc_approach_points(target, standoff).find_map(&mut is_safe)
+}
+
+pub(crate) fn npc_approach_points(
+    target: WorldPosition,
+    standoff: f32,
+) -> impl Iterator<Item = Vec3> {
     const APPROACH_ANGLE_OFFSETS: [f32; 8] = [
         0.0,
         PI / 4.0,
@@ -424,8 +431,7 @@ pub fn first_safe_npc_approach_point(
 
     APPROACH_ANGLE_OFFSETS
         .into_iter()
-        .filter_map(|offset| target_approach_point(target, offset, standoff))
-        .find_map(&mut is_safe)
+        .filter_map(move |offset| target_approach_point(target, offset, standoff))
 }
 
 fn target_approach_point(target: WorldPosition, angle_offset: f32, standoff: f32) -> Option<Vec3> {
@@ -462,6 +468,61 @@ pub fn npc_front_approach_target(command: &GameplayCommand) -> Option<EntityId> 
     } else {
         None
     }
+}
+
+/// Exact contact identity admitted by the lane's checked NPC approach, not an
+/// arbitrary option available to callers of the ordinary validator.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct QuestContact {
+    pub quest: u32,
+    pub giver: EntityId,
+    pub target: WorldPosition,
+    pub point: Vec3,
+}
+
+pub(crate) fn quest_contact_position_valid(player: WorldPosition, contact: &QuestContact) -> bool {
+    player.map == contact.target.map
+        && player.point.distance(contact.point) <= TURN_IN_NPC_FRONT_TOLERANCE
+        && player.point.distance(contact.target.point) <= TURN_IN_INTERACTION_MAX_RANGE
+}
+
+pub(crate) fn arrived_quest_contact(
+    snapshot: &Snapshot,
+    command: &GameplayCommand,
+    contact: &QuestContact,
+) -> bool {
+    let matches = match command {
+        GameplayCommand::TurnInQuest { quest, giver }
+        | GameplayCommand::RequestQuestReward { quest, giver }
+        | GameplayCommand::ChooseQuestReward { quest, giver, .. } => {
+            *quest == contact.quest && *giver == contact.giver
+        }
+        _ => false,
+    };
+    matches
+        && snapshot.state.session.in_world
+        && snapshot.state.control.mover.is_none()
+        && !snapshot.state.position.moving
+        && snapshot
+            .state
+            .quests
+            .active
+            .get(&contact.quest)
+            .is_some_and(|q| q.complete)
+        && snapshot
+            .state
+            .entities
+            .0
+            .get(&contact.giver)
+            .is_some_and(|e| {
+                e.kind == wow_state::entities::EntityKind::Unit
+                    && e.interactable
+                    && !e.hostile
+                    && !e.is_dead()
+                    && e.position == Some(contact.target)
+            })
+        && active_mover(snapshot)
+            .is_some_and(|player| quest_contact_position_valid(player, contact))
 }
 
 fn is_self_targeted_command(snapshot: &Snapshot, command: &GameplayCommand) -> bool {
@@ -528,13 +589,11 @@ pub fn movement_requirement(
     }
 }
 
-/// Return a bounded set of grounded approach points for a targeted combat
-/// action. The first point faces the mover; the remaining points provide
-/// nearby alternatives when that side of the target is behind terrain.
-pub fn combat_approach_candidates(
+/// The same immutable target and range band used by the ring generator.
+pub(crate) fn combat_approach_context(
     snapshot: &Snapshot,
     command: &GameplayCommand,
-) -> Option<(Vec<Vec3>, f32)> {
+) -> Option<(WorldPosition, WorldPosition, RangeBand)> {
     let profile = effective_profile(snapshot, command)?;
     if !matches!(
         command,
@@ -546,16 +605,46 @@ pub fn combat_approach_candidates(
     ) {
         return None;
     }
-    let band = RangeBand {
-        minimum: profile.minimum_range,
-        maximum: profile.maximum_range,
-        preferred: profile.approach_range,
-    };
     let mover = active_mover(snapshot)?;
     let target = target_position(snapshot, profile.target)?;
     if mover.map != target.map {
         return None;
     }
+    Some((
+        mover,
+        target,
+        RangeBand {
+            minimum: profile.minimum_range,
+            maximum: profile.maximum_range,
+            preferred: profile.approach_range,
+        },
+    ))
+}
+
+/// A physical candidate keeps the existing preferred planar ring and legal
+/// command band. The full three-dimensional maximum is an additional
+/// conservative screen; actual live command range and sight checks still run.
+pub(crate) fn combat_ground_contact_in_range(
+    target: WorldPosition,
+    band: RangeBand,
+    contact: WorldPosition,
+) -> bool {
+    let planar = (target.point.x - contact.point.x).hypot(target.point.y - contact.point.y);
+    target.map == contact.map
+        && planar.is_finite()
+        && planar >= band.minimum
+        && planar <= band.preferred
+        && contact.point.distance(target.point) <= band.maximum
+}
+
+/// Return a bounded set of grounded approach points for a targeted combat
+/// action. The first point faces the mover; the remaining points provide
+/// nearby alternatives when that side of the target is behind terrain.
+pub fn combat_approach_candidates(
+    snapshot: &Snapshot,
+    command: &GameplayCommand,
+) -> Option<(Vec<Vec3>, f32)> {
+    let (mover, target, band) = combat_approach_context(snapshot, command)?;
     let distance = movement_distance(snapshot, mover.point, target.point);
     if distance <= band.maximum {
         return None;

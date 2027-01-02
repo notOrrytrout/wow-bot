@@ -40,11 +40,12 @@ impl<'a> NamedGrindAuthority<'a> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LocalDebugAuthority {
+#[derive(Clone, Copy, PartialEq)]
+enum LocalActionAuthority {
     None,
     Vendor,
     StationaryControl,
+    ArrivedQuestContact(spatial::QuestContact),
 }
 
 impl ActionValidator {
@@ -54,6 +55,23 @@ impl ActionValidator {
         action: ProposedAction,
     ) -> ValidationOutcome {
         Self::validate_with_materials(snapshot, context, action, None)
+    }
+
+    pub(crate) fn validate_arrived_quest_contact(
+        snapshot: &Snapshot,
+        context: ValidationContext,
+        action: ProposedAction,
+        contact: spatial::QuestContact,
+    ) -> ValidationOutcome {
+        Self::validate_inner(
+            snapshot,
+            context,
+            action,
+            None,
+            LocalActionAuthority::ArrivedQuestContact(contact),
+            None,
+            false,
+        )
     }
 
     pub(crate) fn validate_with_materials(
@@ -67,7 +85,7 @@ impl ActionValidator {
             context,
             action,
             materials,
-            LocalDebugAuthority::None,
+            LocalActionAuthority::None,
             None,
             false,
         )
@@ -85,7 +103,7 @@ impl ActionValidator {
             context,
             action,
             None,
-            LocalDebugAuthority::Vendor,
+            LocalActionAuthority::Vendor,
             None,
             false,
         )
@@ -103,7 +121,7 @@ impl ActionValidator {
             context,
             action,
             None,
-            LocalDebugAuthority::StationaryControl,
+            LocalActionAuthority::StationaryControl,
             None,
             false,
         )
@@ -120,7 +138,7 @@ impl ActionValidator {
             context,
             action,
             None,
-            LocalDebugAuthority::None,
+            LocalActionAuthority::None,
             Some(recipe),
             false,
         )
@@ -149,7 +167,7 @@ impl ActionValidator {
             context,
             action,
             None,
-            LocalDebugAuthority::None,
+            LocalActionAuthority::None,
             None,
             allowed,
         )
@@ -160,7 +178,7 @@ impl ActionValidator {
         context: ValidationContext,
         action: ProposedAction,
         materials: Option<(u32, u64, wow_policy::gathering::materials::MaterialOffer)>,
-        debug_authority: LocalDebugAuthority,
+        debug_authority: LocalActionAuthority,
         bank_recipe: Option<u32>,
         auction_permit: bool,
     ) -> ValidationOutcome {
@@ -250,7 +268,7 @@ impl ActionValidator {
             _ => None,
         };
         if let Some((authority_code, character_code)) = stationary_debug_codes {
-            if debug_authority != LocalDebugAuthority::StationaryControl
+            if debug_authority != LocalActionAuthority::StationaryControl
                 || action.origin != PlanOrigin::Operator
             {
                 return reject(
@@ -267,7 +285,7 @@ impl ActionValidator {
                 );
             }
         }
-        let debug_vendor = debug_authority == LocalDebugAuthority::Vendor
+        let debug_vendor = debug_authority == LocalActionAuthority::Vendor
             && action.origin == PlanOrigin::Operator
             && matches!(
                 action.command,
@@ -434,7 +452,11 @@ impl ActionValidator {
                 true,
             );
         }
-        if let Some(movement) = spatial::movement_requirement(snapshot, &action.command) {
+        let arrived_contact = matches!(debug_authority,LocalActionAuthority::ArrivedQuestContact(contact)
+            if action.origin==PlanOrigin::SystemPolicy && spatial::arrived_quest_contact(snapshot,&action.command,&contact));
+        if !arrived_contact
+            && let Some(movement) = spatial::movement_requirement(snapshot, &action.command)
+        {
             return ValidationOutcome::NeedsMovement(movement);
         }
         // No movement requirement can also mean missing or incompatible

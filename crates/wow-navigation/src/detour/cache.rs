@@ -1593,6 +1593,117 @@ impl NavigationData {
         (horizontal <= 0.75 && vertical <= 2.0 && batch.is_current()).then_some(closest.to_wow().2)
     }
 
+    /// Same-tile turns off either end of a current portal, on its far
+    /// polygon. A connected boundary is a hint only, never body clearance.
+    pub(crate) fn adjacent_ground_turns(
+        &self,
+        owner: super::surface::RouteSurface,
+        boundary: [wow_domain::Vec3; 2],
+        inset: f32,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Option<Vec<[wow_domain::Vec3; 2]>> {
+        use wow_domain::Vec3;
+        let [a, b] = boundary;
+        let mut batch = GeometryBatch::new(self, owner.identity.map_id);
+        let mid =
+            |a: Vec3, b: Vec3| Vec3::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5, (a.z + b.z) * 0.5);
+        let m = mid(a, b);
+        let tile = batch.tile_at([m.x, m.y, m.z])?;
+        if stop() || tile.identity != owner.asset_identity {
+            return None;
+        }
+        let tile = &tile.geometry;
+        let index = owner.identity.polygon;
+        if [tile.header.x, tile.header.y, tile.header.layer] != owner.identity.tile {
+            return None;
+        }
+        let polygon = tile.polygons.get(index)?;
+        if polygon.flags != owner.flags
+            || polygon.area != owner.area
+            || owner.kind != SurfaceKind::Ground
+        {
+            return None;
+        }
+        let world = |p: DetourPoint| {
+            let (x, y, z) = p.to_wow();
+            Vec3::new(x, y, z)
+        };
+        let mut out = Vec::new();
+        let mut lateral = Vec::new();
+        for (i, &link) in polygon.neighbors.iter().enumerate() {
+            if stop() {
+                return None;
+            }
+            if link == 0 || link & EXTERNAL_LINK != 0 {
+                continue;
+            }
+            let next = usize::from(link) - 1;
+            let neighbor = tile.polygons.get(next)?;
+            let edge = polygon_edge(tile, index, i).ok()?;
+            let [u, v] = edge.map(world);
+            if [u, v] == [a, b]
+                || [u, v] == [b, a]
+                || SurfaceKind::from_flags(neighbor.flags) != SurfaceKind::Ground
+                || !neighbor.neighbors.iter().enumerate().any(|(j, &back)| {
+                    usize::from(back) == index + 1
+                        && polygon_edge(tile, next, j).is_ok_and(|e| same_portal(edge, e))
+                })
+            {
+                continue;
+            }
+            let fraction = if u == a || v == a {
+                inset
+            } else if u == b || v == b {
+                1. - inset
+            } else {
+                continue;
+            };
+            let contact = Vec3::new(
+                a.x + (b.x - a.x) * fraction,
+                a.y + (b.y - a.y) * fraction,
+                a.z + (b.z - a.z) * fraction,
+            );
+            // Keep the original midpoint first. A broad receiving edge can
+            // admit a different lateral contact without admitting the unsafe
+            // chord that failed. Measure the alternatives from the shared
+            // corner so the ordering is independent of polygon winding.
+            // These are only hints; the worker must prove the entire directed
+            // rejoin and an independently checked onward continuation.
+            let shared = if u == a || u == b { u } else { v };
+            let other = if shared == u { v } else { u };
+            for exit_fraction in [0.5_f32, 0.75, 0.25] {
+                if stop() {
+                    return None;
+                }
+                let exit = if exit_fraction == 0.5 {
+                    mid(u, v)
+                } else {
+                    Vec3::new(
+                        shared.x + (other.x - shared.x) * exit_fraction,
+                        shared.y + (other.y - shared.y) * exit_fraction,
+                        shared.z + (other.z - shared.z) * exit_fraction,
+                    )
+                };
+                if !out.contains(&[contact, exit])
+                    && !lateral.contains(&[contact, exit])
+                    && [contact, exit].iter().all(|p| {
+                        self.exact_own_ground_surface_current(owner, [p.x, p.y, p.z])
+                            .is_some()
+                    })
+                {
+                    if exit_fraction == 0.5 {
+                        out.push([contact, exit]);
+                    } else {
+                        lateral.push([contact, exit]);
+                    }
+                }
+            }
+        }
+        // Preserve all legacy midpoint proposals before their lateral variants.
+        out.extend(lateral);
+        (!stop() && batch.is_current()).then_some(out)
+    }
+
     /// Exact explicit route-surface support for a known directed portal
     /// bracket, never a nearest-floor selection. Match current asset, own
     /// polygon flags/area and the existing .05 horizontal / floor band.

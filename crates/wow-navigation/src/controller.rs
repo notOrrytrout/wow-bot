@@ -9818,6 +9818,93 @@ impl MovementController {
         })
     }
 
+    /// Resolve a proposed horizontal approach contact without moving its XY.
+    /// A synthetic goal has no observed floor of its own. Require an exact
+    /// unambiguous MMAP surface, corroborated physical contact and stationary
+    /// body clearance. This is an advisory destination only; the ordinary
+    /// route/step and action checks must still prove travel from the actor.
+    pub fn project_supported_ground_contact(
+        &self,
+        nominal: WorldPosition,
+        cancelled: &(dyn Fn() -> bool + Sync),
+    ) -> Option<WorldPosition> {
+        if cancelled() || !nominal.point.is_finite() || !nominal.orientation.is_finite() {
+            return None;
+        }
+        let nav = self.navigation.as_ref()?;
+        let (observations, assets) = nav.surface_candidates_with_assets(
+            nominal.map,
+            &[SurfaceProbe {
+                point: [nominal.point.x, nominal.point.y, nominal.point.z],
+                raw_terrain_height: None,
+                route_height: None,
+                previous: None,
+            }],
+        );
+        if cancelled() {
+            return None;
+        }
+        let observation = observations.first()?;
+        let mesh_z = crate::detour::observed_ground_height(observation)?;
+        let chosen = observation.selected_candidate()?;
+        if chosen.horizontal_offset_yards >= ROUTED_WAYPOINT_CONTACT_EPSILON
+            || observation.candidates.iter().any(|other| {
+                other.identity != chosen.identity
+                    && other.kind == crate::detour::SurfaceKind::Ground
+                    && other.horizontal_offset_yards < ROUTED_WAYPOINT_CONTACT_EPSILON
+                    && (other.height - mesh_z).abs() > crate::vmap::FLOOR_MATCH_YARDS
+            })
+        {
+            // Never choose a stacked floor merely because the synthetic Z is
+            // numerically closer to it. A route-aware caller may instead
+            // choose a separate, independently verified approach.
+            return None;
+        }
+        let mesh = Vec3 {
+            z: mesh_z,
+            ..nominal.point
+        };
+        let agent = nav.ground_agent(nominal.map, &[[mesh.x, mesh.y, mesh.z]])?;
+        let mut evidence = VisionAssetEvidence {
+            origin_surface: Some(chosen.identity),
+            assets: Default::default(),
+        };
+        if !evidence.collect(assets?) || cancelled() {
+            return None;
+        }
+        let mut cache = lock_recover(&self.floors);
+        // The mesh is a local contact hypothesis, not an actor pose or a
+        // checked connection. Use it only to distinguish local support planes.
+        let mut complete = true;
+        let z = self.survey_ground_contact(
+            &mut cache,
+            WorldPosition {
+                point: mesh,
+                ..nominal
+            },
+            mesh,
+            mesh,
+            agent,
+            &mut |used| complete &= evidence.collect(used),
+        )?;
+        if !complete || cancelled() {
+            return None;
+        }
+        let contact = Vec3 { z, ..mesh };
+        let (clearance, body_assets) = cache.with_asset_evidence(|cache| {
+            cache.clearance(&self.vmaps_dir, nominal.map, contact, contact, agent)
+        });
+        drop(cache);
+        (clearance == StaticClearance::Clear
+            && evidence.collect(body_assets)
+            && evidence.current()
+            && !cancelled())
+        .then_some(WorldPosition {
+            point: contact,
+            ..nominal
+        })
+    }
+
     /// A map marker supplies XY only. Seed from terrain rather than
     /// treating missing Z as sea level, then require ordinary MMAP grounding.
     /// This is a search hint, not evidence of an indoor floor or an action target.
@@ -10423,7 +10510,7 @@ impl MovementController {
         let old =
             GroundCandidateObservation::from_checked(old_request, Some(incumbent), None, false)
                 .continuation;
-        if !matches!(old,GroundObservedContinuation::KnownNegative(key) if matches!(key.kind,GroundKnownNegativeKind::LoadedSupportHole | GroundKnownNegativeKind::SeparationOnly))
+        if !matches!(old,GroundObservedContinuation::KnownNegative(key) if matches!(key.kind,GroundKnownNegativeKind::LoadedSupportHole | GroundKnownNegativeKind::SeparationOnly | GroundKnownNegativeKind::StaticBlocked))
             || !same_ground_candidate_request(old_request, request)
         {
             return false;
@@ -10593,6 +10680,266 @@ impl MovementController {
             .to_vec()
     }
 
+    /// One advisory anchor from the incumbent's first *checked* exact
+    /// directed crossing. A distant contact's independent approach can
+    /// otherwise leave the supported corridor too early and hit a different
+    /// obstacle. Neither the graph nor a boundary midpoint grants movement.
+    pub fn checked_far_prefix_contact(
+        &self,
+        request: GroundStaticJoinRequest,
+        old: &CheckedGroundHorizon,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Option<Vec3> {
+        let observed = GroundCandidateObservation::from_checked(request, Some(old), None, false);
+        if !matches!(observed.continuation, GroundObservedContinuation::KnownNegative(key)
+            if key.kind == GroundKnownNegativeKind::StaticBlocked)
+            || !same_ground_candidate_request(old.observation.request, request)
+            || !self.candidate_continuation_assets_current(request, old, observed.continuation)
+            || stop()
+        {
+            return None;
+        }
+        let nav = self.navigation.as_ref()?;
+        let graphs = old.segment.directed_corridor()?;
+        if graphs.last()?.requested_goal != request.destination
+            || !graphs
+                .iter()
+                .all(|graph| graph.map == request.current.map && graph.assets_current())
+        {
+            return None;
+        }
+        let mut current = old;
+        for strip in 0..observed.checked_strips {
+            if stop() || !current.captured_assets_current() {
+                return None;
+            }
+            let supports = current.observation.directed_support.as_ref()?;
+            if supports.len() != current.segment.points.len().saturating_sub(1) {
+                return None;
+            }
+            for (step, support) in supports.iter().enumerate() {
+                if stop() {
+                    return None;
+                }
+                let Some(support) = support else {
+                    continue;
+                };
+                let [from, to] = [
+                    current.segment.points[step],
+                    current.segment.points[step + 1],
+                ];
+                let xyz = |p: Vec3| [p.x, p.y, p.z];
+                if support.probes.first() != Some(&xyz(from))
+                    || support.probes.last() != Some(&xyz(to))
+                {
+                    continue;
+                }
+                let (Some(first), Some(last)) = (
+                    support.surfaces.first().copied(),
+                    support.surfaces.last().copied(),
+                ) else {
+                    continue;
+                };
+                let matches = graphs
+                    .iter()
+                    .flat_map(|graph| graph.edges.iter())
+                    .filter(|edge| {
+                        edge.from.matches_checked(first) && edge.to.matches_checked(last)
+                    })
+                    .collect::<Vec<_>>();
+                let [edge] = matches.as_slice() else {
+                    continue;
+                };
+                let Some(boundary) = edge.boundary else {
+                    continue;
+                };
+                let mut entered = false;
+                if !support.surfaces.iter().all(|surface| {
+                    if edge.to.matches_checked(*surface) {
+                        entered = true;
+                        true
+                    } else {
+                        !entered && edge.from.matches_checked(*surface)
+                    }
+                }) {
+                    continue;
+                }
+                let [a, b] = boundary;
+                let side = |p: Vec3| (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+                if (side(from) * side(to)).partial_cmp(&0.) != Some(std::cmp::Ordering::Less)
+                    || !crosses_exact_ground_portal(
+                        &[
+                            WorldPosition {
+                                point: from,
+                                ..request.current
+                            },
+                            WorldPosition {
+                                point: to,
+                                ..request.current
+                            },
+                        ],
+                        boundary,
+                    )
+                    || !nav.exact_ground_support_current(
+                        request.current.map,
+                        &[xyz(from), xyz(to)],
+                        &[first, last],
+                        stop,
+                    )
+                {
+                    continue;
+                }
+                // Match the current reciprocal portal, not merely the
+                // graph boundary or a skipped/multiedge transition.
+                let pair = [
+                    edge.from.diagnostic_route_reference(a.z),
+                    edge.to.diagnostic_route_reference(b.z),
+                ];
+                // Use the existing quarter contact on the opposite lateral
+                // side of this actual checked crossing. This offers one
+                // distinct way to depart the same supported earlier branch,
+                // without using the failed contact or a polygon blacklist.
+                let d = Vec3::new(to.x - from.x, to.y - from.y, to.z - from.z);
+                let e = Vec3::new(b.x - a.x, b.y - a.y, b.z - a.z);
+                let rel = Vec3::new(a.x - from.x, a.y - from.y, a.z - from.z);
+                let den = d.x * e.y - d.y * e.x;
+                let crossed_fraction = (rel.x * d.y - rel.y * d.x) / den;
+                if !crossed_fraction.is_finite() || !(0.0..=1.0).contains(&crossed_fraction) {
+                    continue;
+                }
+                let fraction = if crossed_fraction >= 0.5 { 0.25 } else { 0.75 };
+                let Some((_, portal)) = nav
+                    .cached_corridor_portals_at_fraction(
+                        request.current.map,
+                        &[pair],
+                        fraction,
+                        stop,
+                    )
+                    .into_iter()
+                    .find(|(_, portal)| portal.boundary == boundary || portal.boundary == [b, a])
+                else {
+                    continue;
+                };
+                if stop()
+                    || !portal
+                        .assets
+                        .iter()
+                        .all(|(p, id)| crate::asset::metadata_identity(p) == Some(*id))
+                    || !graphs.iter().all(|g| g.assets_current())
+                {
+                    return None;
+                }
+                return Some(Vec3::new(
+                    a.x + e.x * fraction,
+                    a.y + e.y * fraction,
+                    a.z + e.z * fraction,
+                ));
+            }
+            if strip + 1 < observed.checked_strips {
+                current = current.prepared.as_deref()?;
+            }
+        }
+        None
+    }
+
+    fn unique_terminal_edge<'a>(
+        &self,
+        request: GroundStaticJoinRequest,
+        current: &'a CheckedGroundHorizon,
+        strips: usize,
+        key: GroundKnownNegativeKey,
+    ) -> Option<(&'a crate::detour::DirectedCorridor, usize)> {
+        let mut terminal = current;
+        for _ in 1..strips {
+            terminal = terminal.prepared.as_deref()?;
+        }
+        let support = terminal
+            .observation
+            .directed_support
+            .as_ref()?
+            .last()?
+            .as_ref()?;
+        let owner = *support.surfaces.last()?;
+        let xyz = |p: Vec3| [p.x, p.y, p.z];
+        if support.probes.last() != Some(&xyz(key.from.point)) {
+            return None;
+        }
+        let nav = self.navigation.as_ref()?;
+        nav.exact_own_ground_surface_current(owner, xyz(key.from.point))?;
+        let graphs = current.segment.directed_corridor()?;
+        let found = graphs
+            .iter()
+            .flat_map(|g| {
+                g.edges
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.from.matches_checked(owner))
+                    .map(move |(i, _)| (g, i))
+            })
+            .collect::<Vec<_>>();
+        let [(graph, index)] = found.as_slice() else {
+            return None;
+        };
+        if graph.map != request.current.map
+            || !graph.assets_current()
+            || graph.requested_goal != request.destination
+        {
+            return None;
+        }
+        Some((*graph, *index))
+    }
+    /// The first later crossing is the earliest possible strict suffix
+    /// rejoin. Offer a turn on its receiving face, so the approach and the
+    /// departure can both be checked before walking up to the obstruction.
+    pub fn static_portal_turns(
+        &self,
+        request: GroundStaticJoinRequest,
+        old: &CheckedGroundHorizon,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Option<Vec<(usize, [Vec3; 2])>> {
+        let observed = GroundCandidateObservation::from_checked(request, Some(old), None, false);
+        let GroundObservedContinuation::KnownNegative(key) = observed.continuation else {
+            return None;
+        };
+        if key.kind != GroundKnownNegativeKind::StaticBlocked
+            || observed.checked_strips != 1
+            || stop()
+            || !self.candidate_continuation_assets_current(request, old, observed.continuation)
+        {
+            return None;
+        }
+        let (graph, index) =
+            self.unique_terminal_edge(request, old, observed.checked_strips, key)?;
+        let next = index + 1;
+        let edge = graph.edges.get(next)?;
+        if graph.source != crate::detour::DirectedCorridorSource::OrderedGraph
+            || graph.edges[index].to != edge.from
+        {
+            return None;
+        }
+        let boundary = edge.boundary?;
+        let pair = [
+            edge.from.diagnostic_route_reference(boundary[0].z),
+            edge.to.diagnostic_route_reference(boundary[1].z),
+        ];
+        let nav = self.navigation.as_ref()?;
+        let (_, portal) = nav
+            .cached_corridor_portals(graph.map, &[pair], stop)
+            .into_iter()
+            .find(|(_, p)| p.boundary == boundary || p.boundary == [boundary[1], boundary[0]])?;
+        let inset = PORTAL_CONTACT_FRACTIONS
+            .into_iter()
+            .min_by(f32::total_cmp)?;
+        let turns = nav.adjacent_ground_turns(pair[1], boundary, inset, stop)?;
+        (!stop()
+            && graph.assets_current()
+            && portal
+                .assets
+                .iter()
+                .all(|(p, i)| crate::asset::metadata_identity(p) == Some(*i)))
+        .then(|| turns.into_iter().map(|pair| (next, pair)).collect())
+    }
+
     /// Advisory finite portal-side contacts for a current retained separation
     /// obstruction. The exact old terminal is independently revalidated, and
     /// both named own-ground sides must prove the same reciprocal current edge.
@@ -10619,42 +10966,11 @@ impl MovementController {
         ) {
             return None;
         }
-        let mut terminal = &current;
-        for _ in 1..observed.checked_strips {
-            terminal = terminal.prepared.as_deref()?;
-        }
-        let support = terminal
-            .observation
-            .directed_support
-            .as_ref()?
-            .last()?
-            .as_ref()?;
-        let owner = *support.surfaces.last()?;
-        let xyz = |p: Vec3| [p.x, p.y, p.z];
-        if support.probes.last() != Some(&xyz(key.from.point)) {
-            return None;
-        }
+        let (graph, index) =
+            self.unique_terminal_edge(request, &current, observed.checked_strips, key)?;
+        let edge = &graph.edges[index];
         let nav = self.navigation.as_ref()?;
-        nav.exact_own_ground_surface_current(owner, xyz(key.from.point))?;
-        let graphs = current.segment.directed_corridor()?;
-        let found = graphs
-            .iter()
-            .flat_map(|g| {
-                g.edges
-                    .iter()
-                    .filter(|e| e.from.matches_checked(owner))
-                    .map(move |e| (g, e))
-            })
-            .collect::<Vec<_>>();
-        let [(graph, edge)] = found.as_slice() else {
-            return None;
-        };
-        if graph.map != request.current.map
-            || !graph.assets_current()
-            || graph.requested_goal != request.destination
-        {
-            return None;
-        }
+        let xyz = |p: Vec3| [p.x, p.y, p.z];
         let boundary = edge.boundary?;
         let pair = [
             edge.from.diagnostic_route_reference(boundary[0].z),
@@ -10779,11 +11095,37 @@ impl MovementController {
                 .iter()
                 .any(|e| e.from.matches_checked(pair[0]) && e.to.matches_checked(pair[1]))
         });
-        let corridor = matches.next()?;
-        if matches.next().is_some() {
+        if let Some(corridor) = matches.next() {
+            if matches.next().is_some() {
+                return None;
+            }
+            return self.later_portal_contacts(corridor, pair, &negative.assets, stop);
+        }
+        // A clipped chord can leave the ordered graph and land in a
+        // neighboring cell. That rejected pair is not a graph transition.
+        // Offer only the unique outgoing portal of the actual near owner.
+        // The ordinary independent downstream rejoin still has to succeed.
+        let mut owners = legs.iter().flat_map(|leg| {
+            leg.edges
+                .iter()
+                .enumerate()
+                .filter(|(_, edge)| edge.from.matches_checked(pair[0]))
+                .map(move |(i, _)| (leg, i))
+        });
+        let (corridor, index) = owners.next()?;
+        if owners.next().is_some()
+            || corridor.source != crate::detour::DirectedCorridorSource::OrderedGraph
+            || corridor.requested_goal != request.destination
+            || corridor.map != request.current.map
+            || legs.iter().any(|leg| {
+                leg.edges.iter().any(|edge| {
+                    edge.from.matches_checked(pair[1]) || edge.to.matches_checked(pair[1])
+                })
+            })
+        {
             return None;
         }
-        self.later_portal_contacts(corridor, pair, &negative.assets, stop)
+        self.corridor_contacts(corridor, index, 1, &negative.assets, stop)
     }
 
     fn later_portal_contacts(
@@ -10793,10 +11135,6 @@ impl MovementController {
         assets: &VisionAssetEvidence,
         stop: &(dyn Fn() -> bool + Sync),
     ) -> Option<Vec<(usize, WorldPosition)>> {
-        let nav = self.navigation.as_ref()?;
-        if stop() || !assets.current() || !corridor.assets_current() {
-            return None;
-        }
         let matches = corridor
             .edges
             .iter()
@@ -10807,12 +11145,27 @@ impl MovementController {
         let [blocker] = matches.as_slice() else {
             return Some(Vec::new());
         };
+        self.corridor_contacts(corridor, blocker + 1, 4, assets, stop)
+    }
+
+    fn corridor_contacts(
+        &self,
+        corridor: &crate::detour::DirectedCorridor,
+        first: usize,
+        limit: usize,
+        assets: &VisionAssetEvidence,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> Option<Vec<(usize, WorldPosition)>> {
+        let nav = self.navigation.as_ref()?;
+        if stop() || !assets.current() || !corridor.assets_current() {
+            return None;
+        }
         let indexed_pairs = corridor
             .edges
             .iter()
             .enumerate()
-            .skip(blocker + 1)
-            .take(4)
+            .skip(first)
+            .take(limit)
             .filter_map(|(index, edge)| {
                 let points = edge.boundary?;
                 Some((
@@ -11888,7 +12241,7 @@ impl MovementController {
         self.plan_ground_route_through(current, &[waypoint], destination, cancelled)
     }
 
-    fn plan_ground_route_through(
+    pub fn plan_ground_route_through(
         &self,
         current: WorldPosition,
         waypoints: &[Vec3],
@@ -23396,6 +23749,120 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires actual live-run MMAP, VMAP and terrain assets"]
+    fn live_combat_ring_ground_contact_probe() {
+        let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
+        let c = lookahead_asset_controller(&root).with_maximum_step(0.7);
+        let xyz = |v: [u32; 3]| {
+            Vec3::new(
+                f32::from_bits(v[0]),
+                f32::from_bits(v[1]),
+                f32::from_bits(v[2]),
+            )
+        };
+        for (name, origin, yaw, ring, target) in [
+            (
+                "movement16",
+                [0xc609e5f3, 0xc302c2b4, 0x42a1ba06],
+                0x3edba76e,
+                [0xc609e67f, 0xc3044fe7, 0x42a4ecea],
+                [0xc6096283, 0xc304cdb7, 0x42a4ecea],
+            ),
+            (
+                "movement34",
+                [0xc609ad4e, 0xc333570d, 0x42a44759],
+                0xbf3c1ca4,
+                [0xc609a2de, 0xc333a1cc, 0x42a578f8],
+                [0xc6091fb0, 0xc3374d56, 0x42a578f8],
+            ),
+        ] {
+            let from = WorldPosition {
+                map: 0,
+                point: xyz(origin),
+                orientation: f32::from_bits(yaw),
+            };
+            let ring = xyz(ring);
+            let target = xyz(target);
+            let request = |destination| GroundStaticJoinRequest {
+                context: GroundPreviewContext {
+                    stamp: ValidityStamp::default(),
+                    character: 3214,
+                },
+                current: from,
+                destination,
+                maximum_step: 0.7,
+                acceptable_range: 0.75,
+                use_3d_arrival: true,
+            };
+            let ungrounded = c.plan_route_cancellable(from, ring, &|| false).unwrap();
+            let old_measure = ungrounded.measurements(from).unwrap();
+            let old = c.checked_ground_horizon(&ungrounded, request(ring), &|| false, |_, _| true);
+            eprintln!(
+                "{name} old={old_measure:?} checked={:?}",
+                old.as_ref().map(|p| (p.endpoint, p.segment.points().len()))
+            );
+            assert!(
+                old.is_none(),
+                "{name}: original copied-Z approach was not admitted"
+            );
+            let nominal = WorldPosition {
+                point: ring,
+                ..from
+            };
+            let contact = c
+                .project_supported_ground_contact(nominal, &|| false)
+                .expect("actual unambiguous supported body-clear ground contact")
+                .point;
+            assert_eq!(contact.x, ring.x);
+            assert_eq!(contact.y, ring.y);
+            assert_ne!(contact.z, ring.z);
+            // Ground action range is planar. Fireball rank 133's existing
+            // hostile maximum is 35 yards; preferred ground ring is 33.
+            assert!((contact.x - target.x).hypot(contact.y - target.y) <= 33.0);
+            assert!(contact.distance(target) <= 35.0);
+            assert!(
+                c.project_supported_ground_contact(nominal, &|| true)
+                    .is_none()
+            );
+            assert!(
+                c.project_supported_ground_contact(
+                    WorldPosition {
+                        point: Vec3 {
+                            z: ring.z + 20.,
+                            ..ring
+                        },
+                        ..from
+                    },
+                    &|| false
+                )
+                .is_none(),
+                "unrelated floor reference must not snap"
+            );
+            let plan = c.plan_route_cancellable(from, contact, &|| false).unwrap();
+            let proof = c
+                .checked_ground_horizon(&plan, request(contact), &|| false, |_, _| true)
+                .expect("ordinary strict checked horizon to actual contact");
+            let observed = GroundCandidateObservation::from_checked(
+                request(contact),
+                Some(&proof),
+                None,
+                false,
+            );
+            eprintln!(
+                "{name} new endpoint={:?} steps={} continuation={:?}",
+                proof.endpoint,
+                proof.segment.points().len(),
+                observed.continuation
+            );
+            assert_eq!(observed.continuation, GroundObservedContinuation::Arrived);
+            assert!(
+                proof.endpoint.point.distance(target) <= 35.0,
+                "actual checked arrival still within existing cast range"
+            );
+        }
+    }
+
+    #[test]
     fn ground_z_contract_does_not_promote_missing_assets_to_verified_support() {
         let dir =
             std::env::temp_dir().join(format!("wow-ground-z-contract-{}", std::process::id()));
@@ -23406,6 +23873,11 @@ mod tests {
             point: Vec3::new(0., 0., 123.),
             orientation: 0.,
         };
+        assert!(
+            controller
+                .project_supported_ground_contact(position, &|| false)
+                .is_none()
+        );
         assert!(matches!(
             controller.resolve_ground_z(position, GroundZMode::AuthoredWaypoint, &|| false),
             Err(NavigationError::MissingNavigationData)

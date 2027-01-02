@@ -1153,6 +1153,23 @@ pub(super) fn prove_distinct_far_continuation(
     risk: &GroundRouteRisk,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> Option<CheckedGroundHorizon> {
+    prove_distinct_far_continuation_with_rejection(
+        controller, comparison, first, history, risk, stop, None,
+    )
+}
+
+/// Return a scoped, physically revalidated alternate static failure only
+/// when it actually blocked the candidate. An unchecked/unknown/reversed
+/// candidate never earns another search attempt.
+pub(super) fn prove_distinct_far_continuation_with_rejection(
+    controller: &wow_navigation::MovementController,
+    comparison: FarContinuationComparison<'_>,
+    first: &CheckedGroundHorizon,
+    history: &Trail,
+    risk: &GroundRouteRisk,
+    stop: &(dyn Fn() -> bool + Sync),
+    alternate_static: Option<&mut Option<wow_navigation::GroundKnownNegativeKey>>,
+) -> Option<CheckedGroundHorizon> {
     let FarContinuationComparison {
         scope,
         incumbent: old,
@@ -1179,6 +1196,23 @@ pub(super) fn prove_distinct_far_continuation(
         history,
         risk,
     );
+    if let Some(alternate_static) = alternate_static
+        && let GroundObservedContinuation::KnownNegative(key) = evidence.observation.continuation
+        && matches!(end, FarContinuationFailure::StaticBlocked(_))
+        && key.kind == GroundKnownNegativeKind::StaticBlocked
+        && evidence.admits_ordinary_incumbent()
+        && checked_chain_assets_current(&chain)
+        && controller.revalidate_candidate_continuation(
+            request,
+            &mut chain,
+            evidence.observation.continuation,
+            stop,
+        )
+        && !stop()
+    {
+        *alternate_static = Some(key);
+        return None;
+    }
     if terminal.is_some()
         || !evidence.admits_ordinary_incumbent()
         || !(evidence.observation.continuation == GroundObservedContinuation::Arrived
@@ -1191,6 +1225,28 @@ pub(super) fn prove_distinct_far_continuation(
     }
     let old_points = checked_chain_points(old)?;
     let points = checked_chain_points(&chain)?;
+    // Radial reach alone can send a future seam up an unrelated branch.
+    // Compare the same goal from the checked alternative contact using
+    // existing directed costs, not a beeline or the cost of getting there.
+    if evidence.observation.continuation != GroundObservedContinuation::Arrived {
+        let prior = old.segment.directed_corridor()?;
+        let onward = chain.segment.directed_corridor()?.last()?;
+        let original = prior
+            .iter()
+            .try_fold(0.0f32, |sum, leg| Some(sum + leg.graph_weighted_cost?))?;
+        let remaining = onward.graph_weighted_cost?;
+        if !prior.iter().all(|leg| leg.assets_current())
+            || !onward.assets_current()
+            || onward.start.identity != surface
+            || onward.goal != prior.last()?.goal
+            || onward.requested_goal != request.destination
+            || !original.is_finite()
+            || !remaining.is_finite()
+            || remaining >= original
+        {
+            return None;
+        }
+    }
     // The projected contact lies beyond the rejected range, and its actual
     // checked successor—not a longer or shorter raw graph cost—is required.
     // An alternate can be shorter; do not reward extra travel.
@@ -1480,6 +1536,7 @@ struct DirectedObstructionContact {
     occurrence: Option<usize>,
     point: wow_domain::Vec3,
     portal_normal: bool,
+    turn: Option<wow_domain::Vec3>,
 }
 
 /// Preserve every original proposal and its order. New finite contacts get
@@ -1504,6 +1561,7 @@ fn interleave_separation_normals(
             occurrence: None,
             point,
             portal_normal: true,
+            turn: None,
         });
         if let Some(next) = legacy.pop_front() {
             remaining.push_back(next);
@@ -1512,6 +1570,81 @@ fn interleave_separation_normals(
     remaining.append(&mut legacy);
 }
 
+/// Work ordering for static portal recovery. The existing survey range is a
+/// local search boundary, not a route-quality or movement-admission rule.
+pub(super) fn local_static_portal_search(request: GroundStaticJoinRequest) -> bool {
+    request.current.point.distance(request.destination)
+        <= wow_navigation::detour::VISION_RANGE_YARDS
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum DirectedRejoinSearch<'a> {
+    All,
+    Existing {
+        deferred_static: Option<&'a std::cell::Cell<bool>>,
+    },
+    StaticOnly,
+}
+
+impl DirectedRejoinSearch<'_> {
+    fn includes(self, kind: GroundKnownNegativeKind) -> bool {
+        let is_static = kind == GroundKnownNegativeKind::StaticBlocked;
+        match self {
+            Self::All => true,
+            Self::Existing { deferred_static } => {
+                if is_static && let Some(deferred) = deferred_static {
+                    deferred.set(true);
+                }
+                !is_static
+            }
+            Self::StaticOnly => is_static,
+        }
+    }
+}
+
+/// The legacy proof remains useful when comparison is incomplete or cannot
+/// show a same-goal improvement. A static portal proof may still be selected
+/// when the legacy search produces no independently ready route.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prefer_static_portal_rejoin(
+    controller: &wow_navigation::MovementController,
+    scope: CandidateScope,
+    incumbent: Option<&CheckedGroundHorizon>,
+    challenger: &CheckedGroundHorizon,
+    history: &Trail,
+    risk: &GroundRouteRisk,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> bool {
+    let evidence = CandidateEvidence::observe(
+        scope,
+        CandidateSource::VisionVia,
+        Some(challenger),
+        false,
+        history,
+        risk,
+    );
+    if !challenger.has_directed_rejoin()
+        || !evidence.admits_directed_rejoin()
+        || !controller.revalidate_directed_admission(
+            challenger,
+            scope.request.context,
+            scope.request.current,
+        )
+        || !controller.candidate_continuation_assets_current(
+            scope.request,
+            challenger,
+            evidence.observation.continuation,
+        )
+        || !checked_chain_assets_current(challenger)
+    {
+        return false;
+    }
+    incumbent.is_none_or(|old| {
+        !stop() && better_onward(controller, scope.request, old, challenger, stop)
+    })
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prove_directed_obstruction_rejoin_with_body(
     controller: &wow_navigation::MovementController,
@@ -1523,6 +1656,36 @@ pub(super) fn prove_directed_obstruction_rejoin_with_body(
     stop: &(dyn Fn() -> bool + Sync),
     allow_body: bool,
 ) -> Option<(CheckedGroundHorizon, serde_json::Value)> {
+    prove_directed_obstruction_rejoin_search(
+        controller,
+        scope,
+        source,
+        history,
+        risk,
+        openings,
+        stop,
+        allow_body,
+        DirectedRejoinSearch::All,
+    )
+    .map(|(proof, summary, _)| (proof, summary))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prove_directed_obstruction_rejoin_search(
+    controller: &wow_navigation::MovementController,
+    scope: CandidateScope,
+    source: ObstructionSource<'_>,
+    history: &Trail,
+    risk: &GroundRouteRisk,
+    openings: impl FnOnce(wow_navigation::GroundKnownNegativeKey, usize) -> Vec<wow_domain::Vec3>,
+    stop: &(dyn Fn() -> bool + Sync),
+    allow_body: bool,
+    search: DirectedRejoinSearch<'_>,
+) -> Option<(
+    CheckedGroundHorizon,
+    serde_json::Value,
+    GroundKnownNegativeKind,
+)> {
     let (mut old, family) = match source {
         ObstructionSource::Retained(first) => (
             extend_existing_candidate(controller, scope, first, history, risk, stop, true)?,
@@ -1535,8 +1698,9 @@ pub(super) fn prove_directed_obstruction_rejoin_with_body(
     let GroundObservedContinuation::KnownNegative(key) = known else {
         return None;
     };
-    if matches!(source, ObstructionSource::Recovery(_))
-        && key.kind != GroundKnownNegativeKind::SeparationOnly
+    if !search.includes(key.kind)
+        || (matches!(source, ObstructionSource::Recovery(_))
+            && key.kind != GroundKnownNegativeKind::SeparationOnly)
     {
         return None;
     }
@@ -1544,13 +1708,25 @@ pub(super) fn prove_directed_obstruction_rejoin_with_body(
         || witness.reverses_checked_strip
         || !matches!(
             key.kind,
-            GroundKnownNegativeKind::LoadedSupportHole | GroundKnownNegativeKind::SeparationOnly
+            GroundKnownNegativeKind::LoadedSupportHole
+                | GroundKnownNegativeKind::SeparationOnly
+                | GroundKnownNegativeKind::StaticBlocked
         )
         || !controller.revalidate_candidate_continuation(scope.request, &mut old, known, stop)
     {
         return None;
     }
     let contacts: Vec<_> = match key.kind {
+        GroundKnownNegativeKind::StaticBlocked if allow_body => controller
+            .static_portal_turns(scope.request, &old, stop)?
+            .into_iter()
+            .map(|(index, [point, exit])| DirectedObstructionContact {
+                occurrence: Some(index),
+                point,
+                turn: Some(exit),
+                portal_normal: false,
+            })
+            .collect(),
         GroundKnownNegativeKind::LoadedSupportHole => controller
             .directed_loaded_hole_portals(&old, scope.request, stop)?
             .into_iter()
@@ -1558,6 +1734,7 @@ pub(super) fn prove_directed_obstruction_rejoin_with_body(
                 occurrence: Some(index),
                 point: pose.point,
                 portal_normal: false,
+                turn: None,
             })
             .collect(),
         GroundKnownNegativeKind::SeparationOnly => {
@@ -1567,6 +1744,7 @@ pub(super) fn prove_directed_obstruction_rejoin_with_body(
                     occurrence: None,
                     point,
                     portal_normal: false,
+                    turn: None,
                 })
                 .collect()
         }
@@ -1580,10 +1758,11 @@ pub(super) fn prove_directed_obstruction_rejoin_with_body(
         occurrence,
         point: contact,
         portal_normal,
+        turn,
     }) = contacts.pop_front()
     {
         let reject = |stage: &str| {
-            if occurrence.is_none() {
+            if occurrence.is_none() || turn.is_some() {
                 tracing::trace!(?contact, stage, "separation opening rejected");
                 #[cfg(test)]
                 eprintln!(
@@ -1595,9 +1774,10 @@ pub(super) fn prove_directed_obstruction_rejoin_with_body(
         if stop() {
             return None;
         }
-        let Ok(raw) = controller.plan_ground_route_via(
+        let waypoints = [contact, turn.unwrap_or(contact)];
+        let Ok(raw) = controller.plan_ground_route_through(
             scope.request.current,
-            contact,
+            &waypoints[..1 + usize::from(turn.is_some())],
             scope.request.destination,
             stop,
         ) else {
@@ -1658,7 +1838,7 @@ pub(super) fn prove_directed_obstruction_rejoin_with_body(
                 )
             {
                 let summary = checked.localized_body_avoidance_summary()?;
-                return Some((checked, summary));
+                return Some((checked, summary, key.kind));
             }
         }
         let expected = evidence.observation.continuation;
@@ -1700,7 +1880,7 @@ pub(super) fn prove_directed_obstruction_rejoin_with_body(
             )
         {
             #[cfg(test)]
-            if occurrence.is_none() {
+            if occurrence.is_none() || turn.is_some() {
                 eprintln!(
                     "separation continuation strips={} expected={expected:?} reverse={} checked={}",
                     evidence.observation.checked_strips,
@@ -1745,9 +1925,9 @@ pub(super) fn prove_directed_obstruction_rejoin_with_body(
             reject("current");
             continue;
         }
-        let summary = serde_json::json!({"portal_contact_occurrence":occurrence,"portal_normal_contact":portal_normal.then_some(contact),"source":format!("{family:?}"),"old":witness.summary(),"candidate":current.summary(),"relation":relation.summary()});
+        let summary = serde_json::json!({"portal_contact_occurrence":occurrence,"adjacent_turn":turn,"portal_normal_contact":portal_normal.then_some(contact),"source":format!("{family:?}"),"old":witness.summary(),"candidate":current.summary(),"relation":relation.summary()});
         candidate.mark_directed_rejoin(old, relation);
-        return Some((candidate, summary));
+        return Some((candidate, summary, key.kind));
     }
     None
 }
@@ -2274,6 +2454,7 @@ mod tests {
                 occurrence: None,
                 point: p(x),
                 portal_normal: false,
+                turn: None,
             }));
         interleave_separation_normals(
             &mut queue,
@@ -2576,6 +2757,627 @@ mod tests {
         );
     }
 
+    #[test]
+    #[ignore = "extracted geometry and advisory survey"]
+    fn recorded_ready_separation_has_a_checked_earlier_departure() {
+        let c = recorded_asset_controller();
+        let start = WorldPosition {
+            map: 0,
+            point: Vec3::new(
+                f32::from_bits(0xc60bd7cd),
+                f32::from_bits(0xc3047e35),
+                f32::from_bits(0x42a70ff9),
+            ),
+            orientation: 0.,
+        };
+        let goal = Vec3::new(
+            f32::from_bits(0xc60b1dfe),
+            f32::from_bits(0xc320d2f1),
+            f32::from_bits(0x42a45d10),
+        );
+        let frame = c
+            .sample_independent_local_vision(start, start.orientation)
+            .unwrap()
+            .0;
+        let via = frame.far_continuation_candidates(Vec3::new(-8_917.766, -140.6273, 80.72826))[0];
+        let mut raw = c
+            .plan_ground_route_via(start, via, goal, &|| false)
+            .unwrap();
+        let mut request = GroundStaticJoinRequest {
+            current: start,
+            destination: goal,
+            ..scope().request
+        };
+        let mut trail = Trail::default();
+        trail.observe(start.point);
+        for _ in 0..4 {
+            let h = c
+                .checked_ground_horizon(&raw, request, &|| false, |_, _| true)
+                .unwrap();
+            trail = trail
+                .projected_exact_suffix(h.segment.points(), request.current.point, h.endpoint.point)
+                .unwrap();
+            raw = h.continuation_hint.unwrap();
+            request.current = h.endpoint;
+        }
+        let mut proof = c
+            .checked_ground_horizon(&raw, request, &|| false, |_, _| true)
+            .unwrap();
+        let ready = c.prepare_ground_continuation(&mut proof, request, &|| false, |_, _| true);
+        let obs = GroundCandidateObservation::from_checked(request, Some(&proof), None, false);
+        eprintln!("seam {:?} legacy_ready {ready} {obs:?}", request.current);
+        assert!(ready && obs.checked_strips == 2);
+        assert!(
+            matches!(obs.continuation,GroundObservedContinuation::KnownNegative(k) if k.kind==GroundKnownNegativeKind::SeparationOnly)
+        );
+        let here = CandidateScope { request, ..scope() };
+        let risk = GroundRouteRisk::default();
+
+        let metadata = wow_policy::combat::spells::travel_metadata().unwrap();
+        let hints = c.entrance_hints(
+            request.current,
+            goal,
+            request.acceptable_range,
+            &metadata.environment,
+            None,
+            &|| false,
+        );
+        assert_eq!(hints.len(), 1);
+        let via = hints[0].entry_point();
+        let raw = c
+            .plan_ground_route_via(request.current, via, goal, &|| false)
+            .unwrap();
+        let first = c
+            .checked_ground_horizon(&raw, request, &|| false, |_, _| true)
+            .unwrap();
+        let verified = verify_existing_arrival_preference(
+            &c,
+            here,
+            (&proof, &first),
+            false,
+            &trail,
+            &risk,
+            &|| false,
+        )
+        .expect("independent four-strip arrival");
+        assert!(verified.prefer_alternate);
+        assert!(super::super::prepared_horizon_chain_reaches_goal(
+            &verified.proof,
+            request,
+            &trail,
+            &risk
+        ));
+        let join = prove_directed_obstruction_rejoin_with_body(
+            &c,
+            here,
+            ObstructionSource::Retained(&proof),
+            &trail,
+            &risk,
+            |_, _| vec![via],
+            &|| false,
+            false,
+        );
+        let (chosen, _) = join.expect("earlier departure certified by directed rejoin");
+        assert!(
+            CandidateEvidence::observe(
+                here,
+                CandidateSource::VisionVia,
+                Some(&chosen),
+                false,
+                &trail,
+                &risk
+            )
+            .admits_directed_rejoin()
+        );
+    }
+    fn recorded_direct_start(start: WorldPosition) -> GroundStaticJoinRequest {
+        GroundStaticJoinRequest {
+            current: start,
+            destination: Vec3::new(
+                f32::from_bits(0xc60b1dfe),
+                f32::from_bits(0xc320d2f1),
+                f32::from_bits(0x42a45d10),
+            ),
+            ..scope().request
+        }
+    }
+    #[test]
+    #[ignore = "extracted MMAP and VMAP"]
+    fn recorded_loaded_hole_off_graph_preserves_a_distinct_exit() {
+        let c = recorded_asset_controller();
+        let mut request = recorded_direct_start(WorldPosition {
+            map: 0,
+            point: Vec3::new(
+                f32::from_bits(0xc60a5a12),
+                f32::from_bits(0xc3289888),
+                f32::from_bits(0x42a05308),
+            ),
+            orientation: f32::from_bits(0x400e3e55),
+        });
+        let mut raw = c
+            .plan_route_cancellable(request.current, request.destination, &|| false)
+            .unwrap();
+        let mut trail = Trail::default();
+        trail.observe(request.current.point);
+        for _ in 0..3 {
+            let h = c
+                .checked_ground_horizon(&raw, request, &|| false, |_, _| true)
+                .unwrap();
+            trail = trail
+                .projected_exact_suffix(h.segment.points(), request.current.point, h.endpoint.point)
+                .unwrap();
+            raw = h.continuation_hint.unwrap();
+            request.current = h.endpoint;
+        }
+        let first = c
+            .checked_ground_horizon(&raw, request, &|| false, |_, _| true)
+            .unwrap();
+        let obs = GroundCandidateObservation::from_checked(request, Some(&first), None, false);
+        eprintln!("actual {obs:?}");
+        assert!(
+            matches!(obs.continuation,GroundObservedContinuation::KnownNegative(k) if k.kind==GroundKnownNegativeKind::LoadedSupportHole)
+        );
+        let here = CandidateScope { request, ..scope() };
+        let risk = GroundRouteRisk::default();
+        let prove = |stop: &(dyn Fn() -> bool + Sync)| {
+            prove_directed_obstruction_rejoin_with_body(
+                &c,
+                here,
+                ObstructionSource::Retained(&first),
+                &trail,
+                &risk,
+                |_, _| unreachable!(),
+                stop,
+                false,
+            )
+        };
+        assert!(prove(&|| true).is_none());
+        let (chosen, detail) = prove(&|| false).expect("physically rejoin beyond off-graph hole");
+        eprintln!("actual rejoin {detail}");
+        assert!(chosen.has_directed_rejoin());
+        assert!(
+            CandidateEvidence::observe(
+                here,
+                CandidateSource::VisionVia,
+                Some(&chosen),
+                false,
+                &trail,
+                &risk
+            )
+            .admits_directed_rejoin()
+        );
+        assert!(c.revalidate_directed_admission(&chosen, request.context, request.current));
+    }
+    #[test]
+    #[ignore = "extracted MMAP and VMAP"]
+    fn recorded_static_prefix_rejoins_before_the_wall() {
+        let c = recorded_asset_controller();
+        let mut request = recorded_direct_start(WorldPosition {
+            map: 0,
+            point: Vec3::new(
+                f32::from_bits(0xc60a5a12),
+                f32::from_bits(0xc3289888),
+                f32::from_bits(0x42a05308),
+            ),
+            orientation: f32::from_bits(0x400e3e55),
+        });
+        let mut raw = c
+            .plan_route_cancellable(request.current, request.destination, &|| false)
+            .unwrap();
+        let mut trail = Trail::default();
+        trail.observe(request.current.point);
+        for _ in 0..3 {
+            let h = c
+                .checked_ground_horizon(&raw, request, &|| false, |_, _| true)
+                .unwrap();
+            trail = trail
+                .projected_exact_suffix(h.segment.points(), request.current.point, h.endpoint.point)
+                .unwrap();
+            raw = h.continuation_hint.unwrap();
+            request.current = h.endpoint;
+        }
+        let first = c
+            .checked_ground_horizon(&raw, request, &|| false, |_, _| true)
+            .unwrap();
+        let obs = GroundCandidateObservation::from_checked(request, Some(&first), None, false);
+        eprintln!("actual {obs:?}");
+        assert!(
+            matches!(obs.continuation,GroundObservedContinuation::KnownNegative(k) if k.kind==GroundKnownNegativeKind::LoadedSupportHole)
+        );
+        let here = CandidateScope { request, ..scope() };
+        let risk = GroundRouteRisk::default();
+        let prove = |stop: &(dyn Fn() -> bool + Sync)| {
+            prove_directed_obstruction_rejoin_with_body(
+                &c,
+                here,
+                ObstructionSource::Retained(&first),
+                &trail,
+                &risk,
+                |_, _| unreachable!(),
+                stop,
+                false,
+            )
+        };
+        assert!(prove(&|| true).is_none());
+        let (mut chosen, detail) =
+            prove(&|| false).expect("physically rejoin beyond off-graph hole");
+        eprintln!("actual rejoin {detail}");
+        assert!(chosen.has_directed_rejoin());
+        assert!(
+            CandidateEvidence::observe(
+                here,
+                CandidateSource::VisionVia,
+                Some(&chosen),
+                false,
+                &trail,
+                &risk
+            )
+            .admits_directed_rejoin()
+        );
+        assert!(c.revalidate_directed_admission(&chosen, request.context, request.current));
+
+        for i in 0..4 {
+            trail = trail
+                .projected_exact_suffix(
+                    chosen.segment.points(),
+                    request.current.point,
+                    chosen.endpoint.point,
+                )
+                .unwrap();
+            request.current = chosen.endpoint;
+            if i == 3 {
+                break;
+            }
+            chosen = *chosen
+                .prepared
+                .take()
+                .expect("prepared through the first rejoin");
+        }
+        let here = CandidateScope { request, ..here };
+        let wall = c
+            .checked_ground_horizon(
+                &chosen.continuation_hint.unwrap(),
+                request,
+                &|| false,
+                |_, _| true,
+            )
+            .unwrap();
+        let observed = GroundCandidateObservation::from_checked(request, Some(&wall), None, false);
+        eprintln!("wall {request:?} {observed:?}");
+        assert!(
+            matches!(observed.continuation,GroundObservedContinuation::KnownNegative(k) if k.kind==GroundKnownNegativeKind::StaticBlocked)
+        );
+        let rescue = |stop: &(dyn Fn() -> bool + Sync)| {
+            prove_directed_obstruction_rejoin_with_body(
+                &c,
+                here,
+                ObstructionSource::Retained(&wall),
+                &trail,
+                &risk,
+                |_, _| unreachable!(),
+                stop,
+                true,
+            )
+        };
+        assert!(rescue(&|| true).is_none());
+        let (selected, detail) =
+            rescue(&|| false).expect("departure before supported static collision");
+        eprintln!("selected {detail}");
+        assert!(c.revalidate_directed_admission(&selected, request.context, request.current));
+        assert!(!c.revalidate_directed_admission(&selected, request.context, wall.endpoint));
+        assert!(local_static_portal_search(request));
+        // A current local portal remains usable without a legacy winner,
+        // even after its independently verified search used the optional budget.
+        assert!(prefer_static_portal_rejoin(
+            &c,
+            here,
+            None,
+            &selected,
+            &trail,
+            &risk,
+            &|| true,
+        ));
+        // An identical independently ready incumbent cannot be displaced
+        // solely because the same route was found using the portal search.
+        assert!(!prefer_static_portal_rejoin(
+            &c,
+            here,
+            Some(&selected),
+            &selected,
+            &trail,
+            &risk,
+            &|| false,
+        ));
+        assert!(
+            CandidateEvidence::observe(
+                here,
+                CandidateSource::VisionVia,
+                Some(&selected),
+                false,
+                &trail,
+                &risk
+            )
+            .admits_directed_rejoin()
+        );
+        assert_ne!(selected.segment.points()[1], wall.segment.points()[1]);
+        // A valid near ordinary continuation does not require a static
+        // portal witness. Use the independently proved crossing's next
+        // physical seam to test a fresh ordinary route to the same goal.
+        let mut end = &selected;
+        let mut near_trail = trail.clone();
+        let mut near_request = request;
+        while let Some(next) = end.prepared.as_deref() {
+            near_trail = near_trail
+                .projected_exact_suffix(
+                    end.segment.points(),
+                    near_request.current.point,
+                    end.endpoint.point,
+                )
+                .unwrap();
+            near_request.current = end.endpoint;
+            end = next;
+        }
+        let mut legacy = (*end).clone();
+        assert!(local_static_portal_search(near_request));
+        assert!(
+            c.prepare_ground_continuation(&mut legacy, near_request, &|| false, |a, b| risk
+                .allows_step(a, b))
+        );
+        let near_scope = CandidateScope {
+            request: near_request,
+            ..here
+        };
+        assert!(
+            CandidateEvidence::observe(
+                near_scope,
+                CandidateSource::RollingRecovery,
+                Some(&legacy),
+                false,
+                &near_trail,
+                &risk,
+            )
+            .admits_ordinary_incumbent()
+        );
+        assert!(
+            prove_directed_obstruction_rejoin_search(
+                &c,
+                near_scope,
+                ObstructionSource::Retained(&legacy),
+                &near_trail,
+                &risk,
+                |_, _| Vec::new(),
+                &|| false,
+                true,
+                DirectedRejoinSearch::StaticOnly,
+            )
+            .is_none()
+        );
+    }
+    #[test]
+    #[ignore = "extracted MMAP and VMAP"]
+    fn recorded_far_contact_requires_useful_onward_ground() {
+        let c = recorded_asset_controller();
+        let request = recorded_direct_start(WorldPosition {
+            map: 0,
+            point: Vec3::new(
+                f32::from_bits(0xc60aa6e9),
+                f32::from_bits(0xc302b93a),
+                f32::from_bits(0x42a178c6),
+            ),
+            orientation: f32::from_bits(0x3ff06ea6),
+        });
+        let raw = c
+            .plan_route_cancellable(request.current, request.destination, &|| false)
+            .unwrap();
+        let mut trail = Trail::default();
+        trail.observe(request.current.point);
+        let first = c
+            .checked_ground_horizon(&raw, request, &|| false, |_, _| true)
+            .unwrap();
+        let here = CandidateScope { request, ..scope() };
+        let risk = GroundRouteRisk::default();
+        let (old, failed) =
+            inspect_failed_far_continuation(&c, here, &first, &trail, &risk, &|| false).unwrap();
+        let frame = c
+            .sample_independent_local_vision(request.current, request.current.orientation)
+            .unwrap()
+            .0;
+        let vias = frame.far_continuation_candidates(failed.to());
+        eprintln!("current {vias:?}");
+        assert!(vias.len() <= 4);
+        let mut accepted = Vec::new();
+        for via in vias {
+            let Ok(route) =
+                c.plan_ground_route_via(request.current, via, request.destination, &|| false)
+            else {
+                continue;
+            };
+            let Some(h) = c.checked_ground_horizon(&route, request, &|| false, |_, _| true) else {
+                continue;
+            };
+            let prove = |stop: &(dyn Fn() -> bool + Sync)| {
+                prove_distinct_far_continuation(
+                    &c,
+                    FarContinuationComparison {
+                        scope: here,
+                        incumbent: &old,
+                        failed: &failed,
+                        via,
+                    },
+                    &h,
+                    &trail,
+                    &risk,
+                    stop,
+                )
+            };
+            assert!(prove(&|| true).is_none());
+            if let Some(proof) = prove(&|| false) {
+                let obs =
+                    GroundCandidateObservation::from_checked(request, Some(&proof), None, false);
+                eprintln!("accepted {via:?} {obs:?}");
+                accepted.push((via, obs));
+            }
+        }
+        assert!(
+            !accepted
+                .iter()
+                .any(|(p, _)| p.distance(Vec3::new(-8893.136, -100.40306, 83.22608)) < 0.01),
+            "locally safe excursion with a worse onward corridor"
+        );
+        assert!(
+            accepted
+                .iter()
+                .any(|(p, _)| p.distance(Vec3::new(-8908.085, -119.9719, 82.41222)) < 0.01),
+            "verified alternative through a distinct approach"
+        );
+    }
+    #[test]
+    #[ignore = "extracted MMAP and VMAP"]
+    fn recorded_far_static_approach_can_use_earlier_checked_portal() {
+        let controller = recorded_asset_controller();
+        // Both perturbed attended-stop approaches share the same actual
+        // recorded position, but have different observed facing.
+        for heading in [97.623_f32, 117.623] {
+            let request = recorded_direct_start(WorldPosition {
+                map: 0,
+                point: Vec3::new(
+                    f32::from_bits(0xc60aa98f),
+                    f32::from_bits(0xc3028422),
+                    f32::from_bits(0x42a18462),
+                ),
+                orientation: heading.to_radians(),
+            });
+            let scope = CandidateScope { request, ..scope() };
+            let risk = GroundRouteRisk::default();
+            let mut trail = Trail::default();
+            trail.observe(request.current.point);
+            let raw = controller
+                .plan_route_cancellable(request.current, request.destination, &|| false)
+                .unwrap();
+            let first = controller
+                .checked_ground_horizon(&raw, request, &|| false, |_, _| true)
+                .unwrap();
+            let (old, failed) =
+                inspect_failed_far_continuation(&controller, scope, &first, &trail, &risk, &|| {
+                    false
+                })
+                .unwrap();
+            assert!(matches!(failed, FarContinuationFailure::StaticBlocked(_)));
+            let frame = controller
+                .sample_independent_local_vision(request.current, request.current.orientation)
+                .unwrap()
+                .0;
+            if heading < 100. {
+                assert!(!frame.far_support_gap_near_route(raw.points()));
+            }
+            let via = frame
+                .far_continuation_candidates(failed.to())
+                .into_iter()
+                .find(|p| p.distance(Vec3::new(-8_910.092, -125.89384, 81.93075)) < 0.01)
+                .expect("same measured short far contact");
+            let direct = controller
+                .plan_ground_route_via(request.current, via, request.destination, &|| false)
+                .unwrap();
+            let first_direct = controller
+                .checked_ground_horizon(&direct, request, &|| false, |_, _| true)
+                .unwrap();
+            let comparison = || FarContinuationComparison {
+                scope,
+                incumbent: &old,
+                failed: &failed,
+                via,
+            };
+            let mut rejected = None;
+            assert!(
+                prove_distinct_far_continuation_with_rejection(
+                    &controller,
+                    comparison(),
+                    &first_direct,
+                    &trail,
+                    &risk,
+                    &|| false,
+                    Some(&mut rejected),
+                )
+                .is_none()
+            );
+            assert!(
+                matches!(rejected,Some(key) if key.kind==GroundKnownNegativeKind::StaticBlocked)
+            );
+            let anchor = controller
+                .checked_far_prefix_contact(request, &old, &|| false)
+                .unwrap();
+            assert!(anchor.distance(Vec3::new(-8_894.933, -130.200_01, 81.648_44)) < 0.01);
+            assert!(
+                controller
+                    .checked_far_prefix_contact(request, &old, &|| true)
+                    .is_none()
+            );
+            let mut wrong = request;
+            wrong.context.stamp.ownership = wrong.context.stamp.ownership.next();
+            assert!(
+                controller
+                    .checked_far_prefix_contact(wrong, &old, &|| false)
+                    .is_none()
+            );
+            wrong = request;
+            wrong.current.point.x += 0.7;
+            assert!(
+                controller
+                    .checked_far_prefix_contact(wrong, &old, &|| false)
+                    .is_none()
+            );
+            wrong = request;
+            wrong.destination.x += 1.;
+            assert!(
+                controller
+                    .checked_far_prefix_contact(wrong, &old, &|| false)
+                    .is_none()
+            );
+            assert!(
+                controller
+                    .checked_far_prefix_contact(request, &first, &|| false)
+                    .is_none()
+            );
+            let alternate = controller
+                .plan_ground_route_through(
+                    request.current,
+                    &[anchor, via],
+                    request.destination,
+                    &|| false,
+                )
+                .unwrap();
+            let first_alternate = controller
+                .checked_ground_horizon(&alternate, request, &|| false, |_, _| true)
+                .unwrap();
+            assert!(
+                prove_distinct_far_continuation(
+                    &controller,
+                    comparison(),
+                    &first_alternate,
+                    &trail,
+                    &risk,
+                    &|| true,
+                )
+                .is_none()
+            );
+            let proof = prove_distinct_far_continuation(
+                &controller,
+                comparison(),
+                &first_alternate,
+                &trail,
+                &risk,
+                &|| false,
+            )
+            .expect("earlier checked portal permits useful distinct contact and onward ground");
+            assert!(matches!(
+                GroundCandidateObservation::from_checked(request, Some(&proof), None, false,)
+                    .continuation,
+                GroundObservedContinuation::PositiveTail | GroundObservedContinuation::Arrived
+            ));
+            assert!(checked_chain_assets_current(&proof));
+        }
+    }
+
     fn recorded_asset_controller() -> wow_navigation::MovementController {
         let root = std::path::PathBuf::from(std::env::var_os("WOW_TEST_DATA").unwrap());
         wow_navigation::MovementController::new_with_mmaps_and_vmaps(
@@ -2585,6 +3387,376 @@ mod tests {
         )
         .unwrap()
         .with_maximum_step(0.7)
+    }
+
+    #[test]
+    #[ignore = "requires current WOW_TEST_DATA, actual recorded quest15 corner input; no live actor"]
+    #[allow(clippy::excessive_precision)]
+    fn recorded_quest15_corner_compares_ranked_openings_and_checked_onward() {
+        let controller = recorded_asset_controller();
+        let goal = Vec3::new(-8817.240234375, -228.76800537109375, 82.99620056152344);
+        let cases = [
+            (
+                8413,
+                WorldPosition {
+                    map: 0,
+                    point: Vec3::new(-8918.1123046875, -144.41258239746094, 80.93208312988281),
+                    orientation: 1.2723426818847656,
+                },
+                [
+                    Vec3::new(-8918.7275390625, -146.4120635986328, 80.99484252929688),
+                    Vec3::new(-8918.521484375, -145.7431640625, 80.9854507446289),
+                    Vec3::new(-8918.31640625, -145.07601928710938, 80.95872497558594),
+                ],
+            ),
+            (
+                8519,
+                WorldPosition {
+                    map: 0,
+                    point: Vec3::new(-8923.6708984375, -144.6941680908203, 81.35345458984375),
+                    orientation: -3.090928554534912,
+                },
+                [
+                    Vec3::new(-8921.5673828125, -144.5876007080078, 81.1644058227539),
+                    Vec3::new(-8922.2607421875, -144.6226806640625, 81.2459487915039),
+                    Vec3::new(-8922.9462890625, -144.6574249267578, 81.2980728149414),
+                ],
+            ),
+            (
+                8628,
+                WorldPosition {
+                    map: 0,
+                    point: Vec3::new(-8921.5263671875, -150.8274688720703, 81.2258529663086),
+                    orientation: -0.6418691873550415,
+                },
+                [
+                    Vec3::new(-8922.544921875, -150.06541442871094, 81.29403686523438),
+                    Vec3::new(-8922.5283203125, -150.07833862304688, 81.2928237915039),
+                    Vec3::new(-8921.9697265625, -150.49607849121094, 81.2546615600586),
+                ],
+            ),
+        ];
+        let risk = GroundRouteRisk::default();
+        for (sequence, origin, preceding) in cases {
+            let request = GroundStaticJoinRequest {
+                current: origin,
+                destination: goal,
+                maximum_step: 0.7,
+                acceptable_range: 18.,
+                use_3d_arrival: true,
+                ..scope().request
+            };
+            let scope = CandidateScope { request, ..scope() };
+            let mut trail = Trail::default();
+            for previous in preceding {
+                trail.observe(previous);
+            }
+            trail.observe(origin.point);
+            let (frame, assets) = controller
+                .sample_independent_local_vision(origin, origin.orientation)
+                .expect("real current survey");
+            let assets = assets.expect("current survey identity");
+            assert!(assets.current());
+            // Ordinary route populates the matching graph first, just as the
+            // actual engine does before ranking these recovery openings.
+            let raw = controller
+                .plan_route_cancellable(origin, goal, &|| false)
+                .ok();
+            let points = frame.planner_opening_candidates_toward(goal);
+            let ranked = controller.rank_goal_openings(
+                origin,
+                goal,
+                18.,
+                raw.as_ref(),
+                &points[..points.len().min(3)],
+                &|| false,
+            );
+            let candidates = super::super::ordered_goal_openings(&ranked, |_| true);
+            assert!(candidates.len() <= 3);
+            let mut checked_positive = 0;
+            for (i, opening) in candidates.iter().copied().enumerate() {
+                assert!(candidates[..i].iter().all(|p| p.distance(opening) > 0.15));
+                let away = opening.distance(goal) > origin.point.distance(goal);
+                let plan = controller.plan_ground_route_via(origin, opening, goal, &|| false);
+                let Ok(raw) = plan else {
+                    eprintln!(
+                        "QUEST15_CORNER seq={sequence} opening={opening:?} away={away} raw_rejected={plan:?}"
+                    );
+                    continue;
+                };
+                let mut diagnostic = wow_navigation::GroundHorizonDiagnostic::default();
+                let first = controller.checked_ground_horizon_observed(
+                    &raw,
+                    request,
+                    &|| false,
+                    |from, next| risk.allows_step(from, next),
+                    &mut diagnostic,
+                );
+                let Some(first) = first else {
+                    eprintln!(
+                        "QUEST15_CORNER seq={sequence} opening={opening:?} away={away} checked_rejected={:?}",
+                        diagnostic.step_reason
+                    );
+                    continue;
+                };
+                let evidence = CandidateEvidence::observe(
+                    scope,
+                    CandidateSource::VisionVia,
+                    Some(&first),
+                    false,
+                    &trail,
+                    &risk,
+                );
+                if !evidence.admits_ordinary_incumbent() {
+                    eprintln!(
+                        "QUEST15_CORNER seq={sequence} opening={opening:?} away={away} rejected_policy={:?}",
+                        evidence.summary()
+                    );
+                    continue;
+                }
+                let continuation = if matches!(
+                    evidence.observation.continuation,
+                    GroundObservedContinuation::Arrived | GroundObservedContinuation::PositiveTail
+                ) {
+                    Some(first.clone())
+                } else {
+                    verified_onward(&controller, scope, &first, &trail, &risk, false, &|| false)
+                };
+                if let Some(proof) = &continuation {
+                    assert!(checked_chain_assets_current(proof));
+                    let verified = CandidateEvidence::observe(
+                        scope,
+                        CandidateSource::VisionVia,
+                        Some(proof),
+                        false,
+                        &trail,
+                        &risk,
+                    );
+                    assert!(verified.admits_ordinary_incumbent());
+                    assert!(matches!(
+                        verified.observation.continuation,
+                        GroundObservedContinuation::Arrived
+                            | GroundObservedContinuation::PositiveTail
+                    ));
+                    checked_positive += 1;
+                }
+                eprintln!(
+                    "QUEST15_CORNER seq={sequence} opening={opening:?} away={away} checked_endpoint={:?} onward_proved={} incoming_reversal={}",
+                    first.endpoint,
+                    continuation.is_some(),
+                    trail.reverses_recent_departure(first.segment.points())
+                );
+            }
+            eprintln!(
+                "QUEST15_CORNER seq={sequence} ranked={ranked:?} actually_considered={} proved_onward_count={checked_positive}",
+                candidates.len()
+            );
+            assert!(assets.current());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires real assets; one bounded supplemental and recorded facing replay at exact quest15 corner"]
+    #[allow(clippy::excessive_precision)]
+    fn recorded_quest15_corner_supplemental_and_faced_one_probe() {
+        let c = recorded_asset_controller();
+        let origin = WorldPosition {
+            map: 0,
+            point: Vec3::new(-8918.1123046875, -144.41258239746094, 80.93208312988281),
+            orientation: 1.2723426818847656,
+        };
+        let goal = Vec3::new(-8817.240234375, -228.76800537109375, 82.99620056152344);
+        let mut trail = Trail::default();
+        for p in [
+            Vec3::new(-8918.7275390625, -146.4120635986328, 80.99484252929688),
+            Vec3::new(-8918.521484375, -145.7431640625, 80.9854507446289),
+            Vec3::new(-8918.31640625, -145.07601928710938, 80.95872497558594),
+            origin.point,
+        ] {
+            trail.observe(p);
+        }
+        let risk = GroundRouteRisk::default();
+        let request = GroundStaticJoinRequest {
+            current: origin,
+            destination: goal,
+            maximum_step: 0.7,
+            acceptable_range: 18.,
+            use_3d_arrival: true,
+            ..scope().request
+        };
+        let check = |request: GroundStaticJoinRequest,
+                     opening: Vec3,
+                     mode: &str,
+                     stop: &(dyn Fn() -> bool + Sync)| {
+            let current = request.current;
+            let scope = CandidateScope { request, ..scope() };
+            let away = opening.distance(goal) > current.point.distance(goal);
+            let Ok(raw) = c.plan_ground_route_via(current, opening, goal, stop) else {
+                eprintln!("QUEST15_LOOK mode={mode} opening={opening:?} away={away} raw_unproved");
+                return false;
+            };
+            if !risk.allows_route(current, raw.points()) || raw.integrity_issue().is_some() {
+                eprintln!("QUEST15_LOOK mode={mode} opening={opening:?} raw_policy_rejected");
+                return false;
+            }
+            let mut diagnostic = wow_navigation::GroundHorizonDiagnostic::default();
+            let Some(first) = c.checked_ground_horizon_observed(
+                &raw,
+                request,
+                stop,
+                |from, next| risk.allows_step(from, next),
+                &mut diagnostic,
+            ) else {
+                eprintln!(
+                    "QUEST15_LOOK mode={mode} opening={opening:?} away={away} first_unproved={:?}",
+                    diagnostic.step_reason
+                );
+                return false;
+            };
+            let evidence = CandidateEvidence::observe(
+                scope,
+                CandidateSource::VisionVia,
+                Some(&first),
+                false,
+                &trail,
+                &risk,
+            );
+            let ordinary = if evidence.admits_ordinary_incumbent() {
+                if matches!(
+                    evidence.observation.continuation,
+                    GroundObservedContinuation::Arrived | GroundObservedContinuation::PositiveTail
+                ) && c.candidate_continuation_assets_current(
+                    request,
+                    &first,
+                    evidence.observation.continuation,
+                ) {
+                    Some(first.clone())
+                } else {
+                    verified_onward(&c, scope, &first, &trail, &risk, false, stop)
+                }
+            } else {
+                None
+            };
+            let retreat =
+                if ordinary.is_none() && trail.reverses_recent_departure(first.segment.points()) {
+                    super::super::prove_necessary_ground_retreat(
+                        &c,
+                        &trail,
+                        &risk,
+                        &first,
+                        request,
+                        super::super::MovementPurpose::SearchArea,
+                        None,
+                        stop,
+                    )
+                } else {
+                    None
+                };
+            let proof = ordinary.as_ref().or(retreat.as_ref());
+            if let Some(proof) = proof {
+                assert!(checked_chain_assets_current(proof));
+                assert!(proof.segment.targets(goal));
+            }
+            eprintln!(
+                "QUEST15_LOOK mode={mode} opening={opening:?} away={away} first={:?} ordinary_onward={} necessary_retreat_onward={} evidence={:?}",
+                first.endpoint,
+                ordinary.is_some(),
+                retreat.is_some(),
+                evidence.observation.continuation
+            );
+            proof.is_some()
+        };
+        // Independent bounded supplemental search at the same actual pose.
+        // Keep three already ranked forward slots; only one additional,
+        // distinct point can consume the remaining fourth slot.
+        let forward = c
+            .sample_independent_local_vision(origin, origin.orientation)
+            .unwrap();
+        assert!(forward.1.as_ref().unwrap().current());
+        let raw = c.plan_route_cancellable(origin, goal, &|| false).ok();
+        let p = forward.0.planner_opening_candidates_toward(goal);
+        let ranked = c.rank_goal_openings(
+            origin,
+            goal,
+            18.,
+            raw.as_ref(),
+            &p[..p.len().min(3)],
+            &|| false,
+        );
+        let known = super::super::ordered_goal_openings(&ranked, |_| true);
+        let budget =
+            super::super::RouteWorkerQuota::new(super::super::OPTIONAL_ROUTE_WORK_CHECKPOINTS);
+        let stop = || !budget.take();
+        let excluded = |p: Vec3| {
+            known.iter().any(|v| v.distance(p) <= 0.15) || trail.repeats_failure(&[origin.point, p])
+        };
+        let mut supplemental_proved = false;
+        if let Some((frame, Some(assets))) =
+            c.sample_supplemental_local_vision(origin, goal, &excluded, &stop)
+        {
+            assert!(assets.current());
+            let points = frame
+                .verified_opening_candidates_toward(goal)
+                .into_iter()
+                .filter(|p| !excluded(*p))
+                .take(1)
+                .collect::<Vec<_>>();
+            let ranked = c.rank_goal_openings(origin, goal, 18., raw.as_ref(), &points, &stop);
+            for opening in super::super::ordered_goal_openings(&ranked, |_| true) {
+                supplemental_proved |= check(request, opening, "supplemental", &stop);
+            }
+            eprintln!(
+                "QUEST15_LOOK supplemental_axis={} ranked={ranked:?} forward_slots={} distinct_total={}",
+                frame.facing,
+                known.len(),
+                known.len() + points.len()
+            );
+        }
+        // Offline facing replay, not a live write: actual recorded first
+        // movement after the seven selected turns was west/southwest from
+        // the exact same corner. Derive its heading from that checked
+        // first movement vector, before any translation. No point injected.
+        let next = Vec3::new(-8918.8046875, -144.44764709472656, 80.97501373291016);
+        let facing = (next.y - origin.point.y).atan2(next.x - origin.point.x);
+        let faced = WorldPosition {
+            orientation: facing,
+            ..origin
+        };
+        let budget =
+            super::super::RouteWorkerQuota::new(super::super::OPTIONAL_ROUTE_WORK_CHECKPOINTS);
+        let stop = || !budget.take();
+        let (frame, assets) = c
+            .sample_independent_local_vision(faced, facing)
+            .expect("real faced survey");
+        assert!(assets.unwrap().current());
+        let raw = c.plan_route_cancellable(faced, goal, &stop).ok();
+        let points = frame.planner_opening_candidates_toward(goal);
+        let ranked = c.rank_goal_openings(
+            faced,
+            goal,
+            18.,
+            raw.as_ref(),
+            &points[..points.len().min(4)],
+            &stop,
+        );
+        let mut faced_proved = 0;
+        for opening in super::super::ordered_goal_openings(&ranked, |_| true) {
+            if stop() {
+                break;
+            }
+            faced_proved += usize::from(check(
+                GroundStaticJoinRequest {
+                    current: faced,
+                    ..request
+                },
+                opening,
+                "faced",
+                &stop,
+            ));
+        }
+        eprintln!(
+            "QUEST15_LOOK faced_yaw={facing} ranked={ranked:?} supplemental_proved={supplemental_proved} faced_proved_count={faced_proved} offline_only=true"
+        );
     }
 
     #[test]
@@ -2786,6 +3958,209 @@ mod tests {
             &|| true
         ));
         assert!(cancelled.prepared.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires deployed WOW_TEST_DATA maps, MMAP and VMAP"]
+    fn recorded_coldridge_static_portal_preserves_checked_recovery() {
+        let c = recorded_asset_controller();
+        // The retained horizon from Coldridge 2160, seq282: this exact
+        // future seam was shared by the prior passing and failing traces.
+        let start = WorldPosition {
+            map: 0,
+            point: Vec3::new(
+                f32::from_bits(0xc5c04edf),
+                f32::from_bits(0x42ba8fb2),
+                f32::from_bits(0x43d150c1),
+            ),
+            orientation: f32::from_bits(0xbf808e55),
+        };
+        let request = GroundStaticJoinRequest {
+            current: start,
+            destination: Vec3::new(
+                f32::from_bits(0xc5aeb67b),
+                f32::from_bits(0xc402d604),
+                f32::from_bits(0x43c7de14),
+            ),
+            acceptable_range: 3.75,
+            ..scope().request
+        };
+        let scope = CandidateScope { request, ..scope() };
+        let risk = GroundRouteRisk::default();
+        let stop = || false;
+        let mut trail = Trail::default();
+        // Reconstruct the retained route, not an unrelated fresh shortest
+        // route from the seam. Seq230 selected this physical local bypass.
+        let previous = WorldPosition {
+            point: Vec3::new(
+                f32::from_bits(0xc5c083ef),
+                f32::from_bits(0x42ecbf70),
+                f32::from_bits(0x43d2d4d0),
+            ),
+            ..start
+        };
+        let mut prior_request = GroundStaticJoinRequest {
+            current: previous,
+            ..request
+        };
+        trail.observe(previous.point);
+        let mut raw = c
+            .plan_ground_route_via(
+                previous,
+                Vec3::new(
+                    f32::from_bits(0xc5c06cb3),
+                    f32::from_bits(0x42eecb62),
+                    f32::from_bits(0x43d2cb2a),
+                ),
+                request.destination,
+                &stop,
+            )
+            .unwrap();
+        for _ in 0..3 {
+            let checked = c
+                .checked_ground_horizon(&raw, prior_request, &stop, |a, b| risk.allows_step(a, b))
+                .unwrap();
+            trail = trail
+                .projected_exact_suffix(
+                    checked.segment.points(),
+                    prior_request.current.point,
+                    checked.endpoint.point,
+                )
+                .unwrap();
+            prior_request.current = checked.endpoint;
+            raw = checked.continuation_hint.unwrap();
+        }
+        assert_eq!(prior_request.current.point, request.current.point);
+        let first = c
+            .checked_ground_horizon(&raw, request, &stop, |a, b| risk.allows_step(a, b))
+            .unwrap();
+        let observed = GroundCandidateObservation::from_checked(request, Some(&first), None, false);
+        eprintln!("exact Coldridge seam observation {observed:?}");
+        let GroundObservedContinuation::KnownNegative(key) = observed.continuation else {
+            panic!("expected the same blocked continuation");
+        };
+        assert_eq!(key.kind, GroundKnownNegativeKind::StaticBlocked);
+        assert_eq!(
+            key.from.point,
+            Vec3::new(
+                f32::from_bits(0xc5c04a11),
+                f32::from_bits(0x42b268f3),
+                f32::from_bits(0x43d0f22d)
+            )
+        );
+        assert_eq!(
+            key.to,
+            Vec3::new(
+                f32::from_bits(0xc5c0491b),
+                f32::from_bits(0x42b120f5),
+                f32::from_bits(0x43d0d433)
+            )
+        );
+        assert!(!local_static_portal_search(request));
+        let join = |search| {
+            prove_directed_obstruction_rejoin_search(
+                &c,
+                scope,
+                ObstructionSource::Retained(&first),
+                &trail,
+                &risk,
+                |_, _| Vec::new(),
+                &stop,
+                true,
+                search,
+            )
+        };
+        let deferred_static = std::cell::Cell::new(false);
+        assert!(
+            join(DirectedRejoinSearch::Existing {
+                deferred_static: Some(&deferred_static)
+            })
+            .is_none()
+        );
+        assert!(deferred_static.get());
+        let (static_candidate, detail, kind) =
+            join(DirectedRejoinSearch::StaticOnly).expect("checked portal departure");
+        assert_eq!(kind, GroundKnownNegativeKind::StaticBlocked);
+        eprintln!("exact Coldridge portal comparison {detail}");
+        let mut legacy = None;
+        c.local_ground_alternate(request, &stop, |plan| {
+            let Some(mut candidate) =
+                c.checked_ground_horizon(plan, request, &stop, |a, b| risk.allows_step(a, b))
+            else {
+                return false;
+            };
+            if !c.prepare_ground_continuation(&mut candidate, request, &stop, |a, b| {
+                risk.allows_step(a, b)
+            }) || !CandidateEvidence::observe(
+                scope,
+                CandidateSource::RollingRecovery,
+                Some(&candidate),
+                false,
+                &trail,
+                &risk,
+            )
+            .admits_ordinary_incumbent()
+            {
+                return false;
+            }
+            legacy = Some(candidate);
+            true
+        });
+        let legacy = legacy.expect("previously proven ordinary recovery");
+        eprintln!(
+            "exact Coldridge ordinary recovery {:?}",
+            GroundCandidateObservation::from_checked(request, Some(&legacy), None, false,)
+        );
+        assert!(legacy.captured_assets_current());
+        // More search work or an expired comparison must not revoke an
+        // independently ready incumbent. A remote static-only proof can
+        // still be selected in the absence of any ready ordinary route.
+        assert!(!prefer_static_portal_rejoin(
+            &c,
+            scope,
+            Some(&legacy),
+            &static_candidate,
+            &trail,
+            &risk,
+            &|| true,
+        ));
+        assert!(prefer_static_portal_rejoin(
+            &c,
+            scope,
+            None,
+            &static_candidate,
+            &trail,
+            &risk,
+            &stop,
+        ));
+        let compare = prefer_static_portal_rejoin(
+            &c,
+            scope,
+            Some(&legacy),
+            &static_candidate,
+            &trail,
+            &risk,
+            &stop,
+        );
+        assert_eq!(
+            compare,
+            better_onward(&c, request, &legacy, &static_candidate, &stop)
+        );
+        assert!(
+            !compare,
+            "the longer detour must not beat the independently useful recovery even with unlimited comparison time"
+        );
+        let mut wrong = scope;
+        wrong.request.destination.x += 1.;
+        assert!(!prefer_static_portal_rejoin(
+            &c,
+            wrong,
+            None,
+            &static_candidate,
+            &trail,
+            &risk,
+            &stop,
+        ));
     }
 
     #[test]
